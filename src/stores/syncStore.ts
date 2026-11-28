@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { getUnsyncedEvaluations, getSettings, updateSettings } from '../db/schema';
-import { fullSync } from '../db/sync';
+import { fullSync, MARKS_SENT_EVENT } from '../db/sync';
 import { isFirebaseConfigured, initializeFirebase } from '../services/firebase';
 import type { SyncStatus } from '../types';
 
@@ -188,6 +188,12 @@ export async function initSyncListeners() {
 
   window.addEventListener('offline', () => {
     useSyncStore.setState({ isOnline: false });
+  });
+
+  // A late acknowledgement can record marks as sent after a sync has already
+  // given up waiting; recount so the screen does not keep calling them unsent.
+  window.addEventListener(MARKS_SENT_EVENT, () => {
+    useSyncStore.getState().updatePendingCount();
   });
 
   // Initial check

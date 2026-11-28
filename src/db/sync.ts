@@ -12,7 +12,7 @@ import {
   Timestamp,
   FieldValue,
 } from 'firebase/firestore';
-import { getFirestoreInstance, isFirebaseConfigured, initializeFirebase } from '../services/firebase';
+import { getFirestoreInstance, isFirebaseConfigured, initializeFirebase, documentsInCloud } from '../services/firebase';
 import {
   db,
   getUnsyncedEvaluations,
@@ -159,6 +159,24 @@ function normalizeBackupCodes(codes: BackupCode[] = []): BackupCode[] {
 }
 
 /** What a mark upload says when the connection, not the cloud, is the problem. */
+/**
+ * Fired whenever marks are recorded as sent outside a sync's own count — a
+ * late acknowledgement — so the unsent count on screen can refresh at once.
+ */
+export const MARKS_SENT_EVENT = 'osce:marks-sent';
+
+async function recordSent(ids: string[]): Promise<void> {
+  for (const id of ids) await markEvaluationSynced(id);
+  if (ids.length > 0) window.dispatchEvent(new Event(MARKS_SENT_EVENT));
+}
+
+/** Ask the cloud directly which of these marks it holds; record those as sent. */
+async function confirmSentByAsking(ids: string[]): Promise<number> {
+  const found = await documentsInCloud(COLLECTIONS.evaluations, ids, limitMs(MARKS_LIMIT_MS));
+  await recordSent([...found]);
+  return found.size;
+}
+
 function slowConnection(syncedCount: number) {
   return {
     success: false,
@@ -226,15 +244,30 @@ export async function syncEvaluationsToCloud(): Promise<{
         batch.set(doc(firestore, COLLECTIONS.evaluations, evaluation.id), toCloud(evaluation));
       }
 
+      const commit = batch.commit();
+      // The upload is not cancelled when we stop waiting for it. If the
+      // cloud's acknowledgement turns up later, the marks are sent: record it
+      // then, rather than leave them counted as unsent until a re-send that
+      // can be just as slow.
+      commit.then(() => recordSent(chunk.map((e) => e.id)), () => {});
+
       try {
-        await withTimeout(batch.commit(), limitMs(MARKS_LIMIT_MS), 'Sending marks');
+        await withTimeout(commit, limitMs(MARKS_LIMIT_MS), 'Sending marks');
         for (const evaluation of chunk) await markEvaluationSynced(evaluation.id);
         syncedCount += chunk.length;
         continue;
       } catch (error) {
-        // Slow is not refused. Stop here: trying each mark on its own down
-        // the same stalled connection would only multiply the wait.
-        if (error instanceof SyncTimeout) return slowConnection(syncedCount);
+        // Slow is not refused. On a phone in the exam hall the cloud can hold
+        // the marks while its acknowledgement is still on the way, so ask it
+        // directly before calling them unsent.
+        if (error instanceof SyncTimeout) {
+          const confirmed = await confirmSentByAsking(chunk.map((e) => e.id));
+          syncedCount += confirmed;
+          if (confirmed === chunk.length) continue;
+          // Stop here: trying each mark on its own down the same stalled
+          // connection would only multiply the wait.
+          return slowConnection(syncedCount);
+        }
         // A batch is all-or-nothing, so one mark the rules refuse used to hold
         // back every other mark in it, on every sync, for good. Retry one at a
         // time so a single refusal costs only itself.
@@ -244,11 +277,19 @@ export async function syncEvaluationsToCloud(): Promise<{
       for (const evaluation of chunk) {
         const ref = doc(firestore, COLLECTIONS.evaluations, evaluation.id);
         try {
-          await withTimeout(setDoc(ref, toCloud(evaluation)), limitMs(MARKS_LIMIT_MS), 'Sending a mark');
+          const write = setDoc(ref, toCloud(evaluation));
+          write.then(() => recordSent([evaluation.id]), () => {});
+          await withTimeout(write, limitMs(MARKS_LIMIT_MS), 'Sending a mark');
           await markEvaluationSynced(evaluation.id);
           syncedCount++;
         } catch (error) {
-          if (error instanceof SyncTimeout) return slowConnection(syncedCount);
+          if (error instanceof SyncTimeout) {
+            if ((await confirmSentByAsking([evaluation.id])) === 1) {
+              syncedCount++;
+              continue;
+            }
+            return slowConnection(syncedCount);
+          }
           // A mark already in the cloud is write-once there. If this device
           // has since filed it under a merged student or circuit, the upload is
           // refused — but the cloud already holds the mark, under the id it

@@ -154,6 +154,55 @@ export function getCurrentUid(): string | null {
 }
 
 /**
+ * Which of these documents the cloud holds, asked by an ordinary HTTPS
+ * request rather than through the Firestore SDK's streaming connection.
+ *
+ * On some phone connections the SDK's upload reaches the cloud but its
+ * acknowledgement does not come back in time, so the phone went on calling a
+ * mark unsent that was already safe. A plain request/response is not held up
+ * the same way. Returns the ids found; an empty set if it cannot ask.
+ */
+export async function documentsInCloud(
+  collection: string,
+  ids: string[],
+  timeoutMs: number
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  const user = auth?.currentUser;
+  if (!user || ids.length === 0) return found;
+  const database = `projects/${firebaseConfig.projectId}/databases/(default)`;
+  const root = import.meta.env.VITE_FIREBASE_EMULATOR === '1'
+    ? 'http://127.0.0.1:8080'
+    : 'https://firestore.googleapis.com';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const token = await user.getIdToken();
+    for (let i = 0; i < ids.length; i += 100) {
+      const res = await fetch(`${root}/v1/${database}/documents:batchGet`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          documents: ids.slice(i, i + 100).map((id) => `${database}/documents/${collection}/${id}`),
+          mask: { fieldPaths: ['examId'] },
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) break;
+      for (const entry of (await res.json()) as Array<{ found?: { name?: string } }>) {
+        const name = entry.found?.name;
+        if (name) found.add(name.slice(name.lastIndexOf('/') + 1));
+      }
+    }
+  } catch {
+    // Offline, too slow or refused: report what was confirmed so far.
+  } finally {
+    clearTimeout(timer);
+  }
+  return found;
+}
+
+/**
  * Get Firebase app instance
  */
 export function getFirebaseApp(): FirebaseApp | null {
