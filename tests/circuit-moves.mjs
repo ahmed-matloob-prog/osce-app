@@ -96,7 +96,8 @@ await page.evaluate(F.seed, {
   candidates: STUDENTS.map((n) => ({ ...F.candidate(cand(n), n, `Student ${n}`), stage: 'S2' })),
 });
 await page.evaluate(putRows, {
-  circuits: [circuit(C1, 1), circuit(C2, 2)],
+  // Circuit 10's id sorts first, as a uuid can: the screen must still go 1, 2, 10.
+  circuits: [circuit(C1, 1), circuit(C2, 2), circuit('00000000-circ-0000-0000-000000000000', 10)],
   checkIns: [checkIn('5001', C1), checkIn('5002', C1), checkIn('5003', C2), checkIn('5004', C1)],
   // 5004 has already been scored, so a re-import must not move them.
   evaluations: [{
@@ -125,6 +126,8 @@ async function openCircuit(n) {
 console.log('\n1. Move one student from the check-in page');
 // ===========================================================================
 await openCircuit(1);
+const tiles = await page.locator('button.w-full.p-3.text-center div.font-medium').allInnerTexts();
+check('circuits are listed in number order', tiles.map((x) => x.trim()), ['Circuit 1', 'Circuit 2', 'Circuit 10']);
 const before = (await live()).find((c) => c.candidateNumber === '5001');
 answers.push(true);
 await row('5001').locator('select').selectOption({ label: 'Circuit 2' });
