@@ -368,6 +368,41 @@ export async function syncExamsToCloud(exams: ExamTemplate[]): Promise<{
 /**
  * Sync candidates to cloud
  */
+/**
+ * Students registered on exam day (provisional) that the cloud does not hold,
+ * asked of the cloud directly. If it cannot be asked — offline, or too slow —
+ * every one counts as missing: this guards Clear this device, and a walk-in's
+ * name and college ID exist nowhere else until they are uploaded.
+ */
+export async function registrationsNotInCloud(): Promise<Candidate[]> {
+  const provisional = (await db.candidates.toArray()).filter((c) => c.provisional && !c.deleted);
+  if (provisional.length === 0) return [];
+  const found = await documentsInCloud(
+    COLLECTIONS.candidates,
+    provisional.map((c) => c.id),
+    limitMs(MARKS_LIMIT_MS)
+  );
+  return provisional.filter((c) => !found.has(c.id));
+}
+
+/**
+ * Send a student registered at a station to the cloud straight away.
+ *
+ * Their name and college ID exist only on this phone until this succeeds, and
+ * the regular sync reaches students last, after downloading the whole roster
+ * — on a slow phone, minutes later or not at all. This does not wait for
+ * anything. If it fails, the sync's "new registrations up" step sends them
+ * later, and Clear this device checks the cloud before it lets anyone clear.
+ */
+export function uploadRegistration(candidate: Candidate): void {
+  if (!isFirebaseConfigured()) return;
+  withTimeout(syncCandidatesToCloud([candidate]), limitMs(STEP_LIMIT_MS), 'Sending a new student')
+    .then((result) => {
+      if (!result.success) console.warn('New student not sent yet; the next sync will retry:', result.error);
+    })
+    .catch((error) => console.warn('New student not sent yet; the next sync will retry:', error));
+}
+
 export async function syncCandidatesToCloud(candidates: Candidate[]): Promise<{
   success: boolean;
   error?: string;
@@ -589,6 +624,17 @@ export async function fullSync(): Promise<{
     if (!evalResult.success && !evalResult.error?.includes('not configured')) {
       problems.push(`marks: ${evalResult.error ?? 'failed'}`);
     }
+
+    // Students registered at a station on this device. The full roster upload
+    // below is skipped whenever the roster download failed — on a slow phone,
+    // every time — so a walk-in registered there never left the phone, and
+    // their marks reached the cloud pointing at nobody. These are new records
+    // the cloud has never held, so sending just them cannot overwrite anything.
+    await step('new registrations up', async () => {
+      if (rosterDown) return; // the full roster upload below carries them
+      const missing = await registrationsNotInCloud();
+      if (missing.length > 0) mustSucceed(await syncCandidatesToCloud(missing));
+    });
 
     // ── up ── only what differs from what was just read
     await step('exams up', async () => {

@@ -4,24 +4,37 @@ import { useSyncStore } from '../stores/syncStore';
 import { getActiveSession, getUnsyncedEvaluations } from '../db/schema';
 import { downloadBackup } from '../services/backupExporter';
 import { markDeviceForClearing } from '../utils/stationCard';
+import { registrationsNotInCloud } from '../db/sync';
 
 /**
  * The way off a station at the end of the day, for an examiner's own phone.
  *
  * Every device holds the exam and its roster so it can work offline. On a
  * college tablet that stays in the building; on a personal phone it goes home.
- * This removes all of it — and refuses while a single mark has not reached the
- * cloud, because on this device those marks exist nowhere else.
+ * This removes all of it — and refuses while a single mark, or a student
+ * registered here, has not reached the cloud, because on this device they
+ * exist nowhere else.
  */
 export default function ClearDeviceCard() {
   const { t } = useTranslation();
-  const { pendingCount, isOnline, isSyncing, syncNow, updatePendingCount } = useSyncStore();
+  const { pendingCount, isOnline, isSyncing, syncNow, updatePendingCount, lastSyncAt } = useSyncStore();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  // Students registered at this station that the cloud does not hold yet,
+  // checked with the cloud directly after every sync.
+  const [unsentStudents, setUnsentStudents] = useState(0);
 
   useEffect(() => {
     updatePendingCount();
   }, [updatePendingCount]);
+
+  useEffect(() => {
+    let live = true;
+    registrationsNotInCloud()
+      .then((missing) => { if (live) setUnsentStudents(missing.length); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [lastSyncAt, isSyncing, isOnline]);
 
   const clear = async () => {
     if (busy) return;
@@ -37,6 +50,12 @@ export default function ClearDeviceCard() {
         setMessage(t('clear.stillUnsent', { count: unsent }));
         return;
       }
+      const students = (await registrationsNotInCloud()).length;
+      setUnsentStudents(students);
+      if (students > 0) {
+        setMessage(t('clear.stillUnsentStudents', { count: students }));
+        return;
+      }
       if (await getActiveSession()) {
         setMessage(t('clear.sessionActive'));
         return;
@@ -49,7 +68,7 @@ export default function ClearDeviceCard() {
     }
   };
 
-  const blocked = pendingCount > 0;
+  const blocked = pendingCount > 0 || unsentStudents > 0;
 
   return (
     <div className="mt-6 bg-white rounded-2xl border border-gray-200 p-5 text-left">
@@ -57,9 +76,10 @@ export default function ClearDeviceCard() {
       <p className="text-sm text-gray-500 mt-1">{t('clear.body')}</p>
 
       {blocked ? (
-        <p className="mt-3 text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-3">
-          {t('clear.unsent', { count: pendingCount })}
-        </p>
+        <div className="mt-3 text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-1">
+          {pendingCount > 0 && <p>{t('clear.unsent', { count: pendingCount })}</p>}
+          {unsentStudents > 0 && <p>{t('clear.unsentStudents', { count: unsentStudents })}</p>}
+        </div>
       ) : (
         <p className="mt-3 text-sm text-green-800 bg-green-50 border border-green-200 rounded-lg p-3">
           {t('clear.allSent')}

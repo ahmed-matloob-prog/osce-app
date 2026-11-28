@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { db, getCandidateByNumber, normalizeCandidateNumber } from '../db/schema';
 import type { Candidate } from '../types';
+import { uploadRegistration } from '../db/sync';
 
 export interface ImportResult {
   added: number;
@@ -214,6 +215,7 @@ export const useCandidateStore = create<CandidateState>((set) => ({
         set((state) => ({
           candidates: state.candidates.map((c) => (c.id === enrolled.id ? enrolled : c)),
         }));
+        uploadRegistration(enrolled);
         return { status: 'already-exists', candidate: enrolled };
       }
       return { status: 'already-exists', candidate: existing };
@@ -235,6 +237,9 @@ export const useCandidateStore = create<CandidateState>((set) => ({
 
     await db.candidates.add(candidate);
     set((state) => ({ candidates: [...state.candidates, candidate] }));
+    // Straight to the cloud, rather than waiting for a sync that reaches
+    // students last: until then this name exists only on this device.
+    uploadRegistration(candidate);
     return { status: 'created', candidate };
   },
 
