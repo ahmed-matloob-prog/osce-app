@@ -17,7 +17,7 @@ import { registrationsNotInCloud } from '../db/sync';
  */
 export default function ClearDeviceCard() {
   const { t } = useTranslation();
-  const { pendingCount, isOnline, isSyncing, syncNow, updatePendingCount, lastSyncAt } = useSyncStore();
+  const { pendingCount, isOnline, isSyncing, syncNow, updatePendingCount, lastSyncAt, syncError } = useSyncStore();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   // Students registered at this station that the cloud does not hold yet,
@@ -79,6 +79,12 @@ export default function ClearDeviceCard() {
         <div className="mt-3 text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-1">
           {pendingCount > 0 && <p>{t('clear.unsent', { count: pendingCount })}</p>}
           {unsentStudents > 0 && <p>{t('clear.unsentStudents', { count: unsentStudents })}</p>}
+          {/* Why the last send failed — on a station there is no other
+              screen that says, and without it nobody can tell a dead
+              connection from a refusal. */}
+          {syncError && !isSyncing && (
+            <p className="text-xs text-amber-800 break-words pt-1">{t('clear.lastTry', { error: syncError })}</p>
+          )}
         </div>
       ) : (
         <p className="mt-3 text-sm text-green-800 bg-green-50 border border-green-200 rounded-lg p-3">
