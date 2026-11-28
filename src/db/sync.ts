@@ -1,6 +1,7 @@
 import {
   collection as collection_,
   doc,
+  documentId,
   getDocFromServer,
   getDocs,
   getDocsFromServer,
@@ -12,7 +13,13 @@ import {
   Timestamp,
   FieldValue,
 } from 'firebase/firestore';
-import { getFirestoreInstance, isFirebaseConfigured, initializeFirebase, documentsInCloud } from '../services/firebase';
+import {
+  getFirestoreInstance,
+  isFirebaseConfigured,
+  initializeFirebase,
+  documentsInCloud,
+  queryCloudByField,
+} from '../services/firebase';
 import {
   db,
   getUnsyncedEvaluations,
@@ -385,6 +392,37 @@ export async function registrationsNotInCloud(): Promise<Candidate[]> {
   return provisional.filter((c) => !found.has(c.id));
 }
 
+export type CloudLookup =
+  | { status: 'found'; candidate: Candidate }
+  | { status: 'other-exam'; candidate: Candidate }
+  | { status: 'not-found' }
+  | { status: 'unreachable' };
+
+/**
+ * Find one student by college ID in the cloud and bring them onto this device.
+ *
+ * A station phone holds only its own circuit. A student from another circuit
+ * — sent to the wrong room, or moved after the phone last synced — is still a
+ * real student with a real record, and must be scored under that record, not
+ * registered again as somebody new. "unreachable" means the cloud could not be
+ * asked; it does not mean the student does not exist.
+ */
+export async function lookUpStudentInCloud(examId: string, typedNumber: string): Promise<CloudLookup> {
+  const number = normalizeCandidateNumber(typedNumber);
+  if (!number || !isFirebaseConfigured()) return { status: 'not-found' };
+  await initializeFirebase();
+  const rows = await queryCloudByField(COLLECTIONS.candidates, 'candidateNumber', number, limitMs(MARKS_LIMIT_MS));
+  if (rows === null) return { status: 'unreachable' };
+  const live = rows.filter((r) => !r.deleted);
+  if (live.length === 0) return { status: 'not-found' };
+  await mergeCandidates(live);
+  const local = await getCandidateByNumber(number);
+  if (!local || local.deleted) return { status: 'not-found' };
+  return local.examIds?.includes(examId)
+    ? { status: 'found', candidate: local }
+    : { status: 'other-exam', candidate: local };
+}
+
 /**
  * Send a student registered at a station to the cloud straight away.
  *
@@ -608,16 +646,26 @@ export async function fullSync(): Promise<{
     // else on this list is of any use to whoever is holding it.
     await step('admin PIN', syncAdminCredential);
 
+    // A station phone reads and writes only its own exam, and only its own
+    // circuit's students (see StationScope). Read once, so the whole run
+    // agrees on it.
+    const scope = stationScope();
+
     // ── down ──
     const mergeResult = await step('exams down', mergeCloudExamsWithLocal);
     // Pull candidates before pushing, so a tablet that has never seen the
     // roster gets one — and so college IDs are reconciled before this device's
-    // own uuids are broadcast.
-    const rosterDown = await step('roster down', mergeCloudCandidates);
-    // Circuits and their assignments, so an examiner's tablet knows which
-    // students belong at its station. This also collapses circuits two
-    // devices created independently.
-    const circuitsDown = await step('circuits down', pullCircuitsAndCheckIns);
+    // own uuids are broadcast. Circuits and their assignments say which
+    // students belong at a station, and collapse circuits two devices created
+    // independently; a station needs them first, to know whom to download.
+    let rosterDown, circuitsDown;
+    if (scope) {
+      circuitsDown = await step('circuits down', () => pullCircuitsAndCheckIns(scope));
+      rosterDown = circuitsDown ? await step('roster down', () => mergeCloudCandidates(scope)) : undefined;
+    } else {
+      rosterDown = await step('roster down', () => mergeCloudCandidates(null));
+      circuitsDown = await step('circuits down', () => pullCircuitsAndCheckIns(null));
+    }
 
     // ── marks ──
     const evalResult = await syncEvaluationsToCloud();
@@ -631,7 +679,9 @@ export async function fullSync(): Promise<{
     // their marks reached the cloud pointing at nobody. These are new records
     // the cloud has never held, so sending just them cannot overwrite anything.
     await step('new registrations up', async () => {
-      if (rosterDown) return; // the full roster upload below carries them
+      // The full roster upload below carries them — but a station's only
+      // covers its own circuit, and a walk-in is checked into none.
+      if (rosterDown && !scope) return;
       const missing = await registrationsNotInCloud();
       if (missing.length > 0) mustSucceed(await syncCandidatesToCloud(missing));
     });
@@ -651,11 +701,19 @@ export async function fullSync(): Promise<{
       // here now is half old, half new, and must not be pushed over the
       // cloud's copy.
       if (!rosterDown) throw new Error('skipped: could not read the cloud copy first');
-      mustSucceed(await syncCandidatesToCloud(await db.candidates.toArray()));
+      let mine = await db.candidates.toArray();
+      // A station read only its own circuit's students, so it may send back
+      // only those: anything else on the phone is left over from before and
+      // has not been compared with the cloud.
+      if (scope) {
+        const read = cloudCopy.get(COLLECTIONS.candidates) ?? new Map();
+        mine = mine.filter((c) => read.has(c.id));
+      }
+      mustSucceed(await syncCandidatesToCloud(mine));
     });
     await step('circuits up', async () => {
       if (!circuitsDown) throw new Error('skipped: could not read the cloud copy first');
-      await pushCircuitsAndCheckIns();
+      await pushCircuitsAndCheckIns(scope);
     });
 
     return {
@@ -754,6 +812,84 @@ async function pushCollection<T extends { id: string }>(
 /** How many rows each collection's last upload actually sent. For diagnosis and tests. */
 export const lastPushCounts = new Map<string, number>();
 
+/**
+ * What a station phone downloads.
+ *
+ * Every device used to download every student, check-in and circuit of every
+ * exam ever held — 641 students on 28 Nov 2026, 389 of them hidden — on every
+ * sync. On a phone in the exam hall that never finished, and everything that
+ * waits behind the download waited with it. A station needs its own circuit's
+ * students and its own exam's circuits and check-ins; nothing else.
+ *
+ * Admin and check-in devices keep the whole picture: they run the roster.
+ */
+export interface StationScope {
+  examId: string;
+  circuitId?: string;
+  circuitNumber?: number;
+}
+
+let cardScope: StationScope | null = null;
+
+/** While a station card is being checked, before the device is pinned to it. */
+export function setCardScope(scope: StationScope | null): void {
+  cardScope = scope;
+}
+
+export function stationScope(): StationScope | null {
+  // A card being checked outranks an existing pinning: the phone may be moving
+  // to another station, or another exam.
+  if (cardScope) return cardScope;
+  try {
+    const a = JSON.parse(localStorage.getItem('osce.deviceAssignment') ?? 'null');
+    if (a?.role === 'examiner' && a.examId) {
+      return { examId: a.examId, circuitId: a.circuitId, circuitNumber: a.circuitNumber };
+    }
+  } catch {
+    // An unreadable assignment is an unpinned device.
+  }
+  return null;
+}
+
+/** Documents of one collection whose field equals a value — one exam's circuits, say. */
+async function fetchWhere(
+  collection: string,
+  field: string,
+  value: string
+): Promise<Record<string, unknown>[]> {
+  if (!isFirebaseConfigured()) return [];
+  await initializeFirebase();
+  const firestore = getFirestoreInstance();
+  if (!firestore) return [];
+  const snapshot = await getDocs(query(collection_(firestore, collection), where(field, '==', value)));
+  cloudCopy.set(
+    collection,
+    new Map(snapshot.docs.map((d) => [d.id, d.data() as Record<string, unknown>]))
+  );
+  return snapshot.docs.map((d) => d.data() as Record<string, unknown>);
+}
+
+/** Documents by id, thirty to a query (Firestore's limit for "in"). */
+async function fetchByIds(collection: string, ids: string[]): Promise<Record<string, unknown>[]> {
+  const copy = new Map<string, Record<string, unknown>>();
+  cloudCopy.set(collection, copy);
+  if (!isFirebaseConfigured() || ids.length === 0) return [];
+  await initializeFirebase();
+  const firestore = getFirestoreInstance();
+  if (!firestore) return [];
+  const out: Record<string, unknown>[] = [];
+  for (let i = 0; i < ids.length; i += 30) {
+    const snapshot = await getDocs(
+      query(collection_(firestore, collection), where(documentId(), 'in', ids.slice(i, i + 30)))
+    );
+    for (const d of snapshot.docs) {
+      copy.set(d.id, d.data() as Record<string, unknown>);
+      out.push(d.data() as Record<string, unknown>);
+    }
+  }
+  return out;
+}
+
 async function fetchCollection(collection: string): Promise<Record<string, unknown>[]> {
   if (!isFirebaseConfigured()) return [];
   await initializeFirebase();
@@ -774,7 +910,7 @@ function isNewer(a?: Date, b?: Date): boolean {
 }
 
 /** Bring circuits and check-ins down and merge them, collapsing duplicate circuits. */
-export async function pullCircuitsAndCheckIns(): Promise<{
+export async function pullCircuitsAndCheckIns(scope: StationScope | null = stationScope()): Promise<{
   circuitsMerged: number;
   checkInsMerged: number;
   duplicateCircuitsResolved: number;
@@ -784,12 +920,22 @@ export async function pullCircuitsAndCheckIns(): Promise<{
   }
 
   // --- pull ---------------------------------------------------------------
-  const cloudCircuits = (await fetchCollection(COLLECTIONS.circuits)).map((d) => ({
+  // A station reads its own exam only.
+  const cloudCircuits = (scope
+    ? await fetchWhere(COLLECTIONS.circuits, 'examId', scope.examId)
+    : await fetchCollection(COLLECTIONS.circuits)
+  ).map((d) => ({
     ...(d as unknown as Circuit),
     updatedAt: fromTimestamp(d.updatedAt as Timestamp | null),
     deletedAt: fromTimestamp(d.deletedAt as Timestamp | null),
   }));
-  const cloudCheckIns = (await fetchCollection(COLLECTIONS.checkIns)).map((d) => ({
+  // The whole exam's check-ins, not just this circuit's: a student moved
+  // out of this circuit must arrive here as moved, and the wrong-circuit
+  // warning names the circuit a visiting student belongs to.
+  const cloudCheckIns = (scope
+    ? await fetchWhere(COLLECTIONS.checkIns, 'examId', scope.examId)
+    : await fetchCollection(COLLECTIONS.checkIns)
+  ).map((d) => ({
     ...(d as unknown as CheckIn),
     checkedInAt: fromTimestamp(d.checkedInAt as Timestamp | null) ?? new Date(),
     updatedAt: fromTimestamp(d.updatedAt as Timestamp | null),
@@ -842,15 +988,19 @@ export async function syncCircuitsAndCheckIns(): Promise<{
  * Send this device's circuits and check-ins — only those that differ from what
  * the pull just read. Run after the pull, never instead of it.
  */
-export async function pushCircuitsAndCheckIns(): Promise<void> {
+export async function pushCircuitsAndCheckIns(scope: StationScope | null = stationScope()): Promise<void> {
   if (!isFirebaseConfigured()) return;
-  await pushCollection(COLLECTIONS.circuits, await db.circuits.toArray(), (c) => ({
+  // A station sends only its own exam's rows: those are all the pull read, and
+  // anything else here is left over from before and must not go back up.
+  const inScope = <T extends { examId: string }>(rows: T[]) =>
+    scope ? rows.filter((r) => r.examId === scope.examId) : rows;
+  await pushCollection(COLLECTIONS.circuits, inScope(await db.circuits.toArray()), (c) => ({
     ...c,
     updatedAt: toTimestamp(c.updatedAt),
     deletedAt: toTimestamp(c.deletedAt),
   }));
 
-  const checkIns = await db.checkIns.toArray();
+  const checkIns = inScope(await db.checkIns.toArray());
   await pushCollection(COLLECTIONS.checkIns, checkIns, (c) => ({
     ...c,
     checkedInAt: toTimestamp(c.checkedInAt),
@@ -1123,7 +1273,25 @@ function mergeExamIds(a?: string[], b?: string[]): string[] {
   return [...new Set([...(a ?? []), ...(b ?? [])])];
 }
 
-export async function mergeCloudCandidates(): Promise<{
+/**
+ * The students a station needs: those checked into its circuit, by id.
+ * Circuits and check-ins must have been pulled first — they say who that is.
+ */
+async function fetchStationCandidates(scope: StationScope): Promise<Record<string, unknown>[]> {
+  const circuit = (await db.circuits.where('examId').equals(scope.examId).toArray()).find(
+    (c) =>
+      !c.deleted &&
+      (scope.circuitNumber !== undefined ? c.circuitNumber === scope.circuitNumber : c.id === scope.circuitId)
+  );
+  const ids = circuit
+    ? (await db.checkIns.where('examId').equals(scope.examId).toArray())
+        .filter((c) => !c.deleted && c.circuitId === circuit.id)
+        .map((c) => c.candidateId)
+    : [];
+  return fetchByIds(COLLECTIONS.candidates, [...new Set(ids)]);
+}
+
+export async function mergeCloudCandidates(scope: StationScope | null = stationScope()): Promise<{
   added: number;
   updated: number;
   duplicatesResolved: number;
@@ -1132,7 +1300,23 @@ export async function mergeCloudCandidates(): Promise<{
     return { added: 0, updated: 0, duplicatesResolved: 0 };
   }
 
-  const cloudCandidates = (await fetchCollection(COLLECTIONS.candidates)).map((d) => ({
+  const raw = scope
+    ? await fetchStationCandidates(scope)
+    : await fetchCollection(COLLECTIONS.candidates);
+  return mergeCandidates(raw);
+}
+
+/**
+ * Merge students read from the cloud into this device's roster: new ones
+ * added, newer copies taken, and one student held under two uuids collapsed
+ * to the lowest. Used by the sync and by a station's lookup of one student.
+ */
+async function mergeCandidates(raw: Record<string, unknown>[]): Promise<{
+  added: number;
+  updated: number;
+  duplicatesResolved: number;
+}> {
+  const cloudCandidates = raw.map((d) => ({
     ...(d as unknown as Candidate),
     registeredAt: fromTimestamp(d.registeredAt as Timestamp | null),
     updatedAt: fromTimestamp(d.updatedAt as Timestamp | null),
