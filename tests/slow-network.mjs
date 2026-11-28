@@ -184,6 +184,36 @@ await P.waitForTimeout(3000);
 check('and the phone agrees, so it can be cleared',
   /All marks from this device have reached the cloud/.test(await P.locator('body').innerText()), true);
 
+console.log('\n4. The cloud saves the mark but its reply never reaches the phone');
+// Exam-hall rehearsal, 28 Nov: the mark was in the cloud 46 s after scoring,
+// yet the phone kept calling it unsent for minutes — the acknowledgement was
+// what got lost. Here the phone's own uploads are held, and the mark is put
+// in the cloud by another route, as the cloud would hold it.
+const MARK4 = 'eeeeeeee-0000-0000-0000-0000000510a4';
+await putMark(MARK4);
+const held4 = [];
+await pctx.route(WRITES, (route) => { held4.push(route); });
+await fetch(`${FS}/evaluations/${MARK4}`, {
+  method: 'PATCH',
+  headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
+  body: JSON.stringify({ fields: { examId: { stringValue: F.EXAM_ID }, synced: { booleanValue: true } } }),
+});
+check('the mark is in the cloud', await inCloud(MARK4), true);
+await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
+await P.waitForTimeout(3000);
+if (!(await P.getByRole('button', { name: /Sending/ }).count())) {
+  await P.getByRole('button', { name: /^Send now$/ }).click({ timeout: 2000 }).catch(() => {});
+}
+let agreed = false;
+for (let i = 0; i < 15 && !agreed; i++) {
+  await P.waitForTimeout(2000);
+  agreed = /All marks from this device have reached the cloud/.test(await P.locator('body').innerText());
+}
+check('the phone finds out by asking, and lets the examiner clear', agreed, true);
+check('while its own upload was still held', held4.length > 0, true);
+await pctx.unroute(WRITES);
+for (const r of held4) await r.abort().catch(() => {});
+
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'}\n`);
 await browser.close();
 process.exit(failures ? 1 : 0);
