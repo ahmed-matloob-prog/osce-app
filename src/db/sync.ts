@@ -19,6 +19,7 @@ import {
   initializeFirebase,
   documentsInCloud,
   queryCloudByField,
+  writeDocumentsDirectly,
 } from '../services/firebase';
 import {
   db,
@@ -184,6 +185,42 @@ async function confirmSentByAsking(ids: string[]): Promise<number> {
   return found.size;
 }
 
+/**
+ * Send marks by plain HTTPS and record the ones the cloud now holds.
+ *
+ * A refusal almost always means the cloud already has the mark (marks are
+ * write-once there, and this device may have re-filed it since), so a refused
+ * mark is looked up before it is called unsent. Never throws.
+ */
+export async function sendMarksDirectly(marks: Evaluation[]): Promise<Set<string>> {
+  const sent = new Set<string>();
+  try {
+    const result = await writeDocumentsDirectly(
+      COLLECTIONS.evaluations,
+      marks.map((evaluation) => {
+        const data: Record<string, unknown> = {
+          ...stripUndefined(evaluation as unknown as Record<string, unknown>),
+          synced: true,
+        };
+        delete data.syncedAt; // stamped by the cloud's clock instead
+        return { id: evaluation.id, data };
+      }),
+      'syncedAt',
+      limitMs(MARKS_LIMIT_MS)
+    );
+    for (const id of result.written) sent.add(id);
+    if (result.refused.length > 0) {
+      for (const id of await documentsInCloud(COLLECTIONS.evaluations, result.refused, limitMs(MARKS_LIMIT_MS))) {
+        sent.add(id);
+      }
+    }
+    await recordSent([...sent]);
+  } catch (error) {
+    console.warn('Sending marks directly failed:', error);
+  }
+  return sent;
+}
+
 function slowConnection(syncedCount: number) {
   return {
     success: false,
@@ -212,12 +249,34 @@ export async function syncEvaluationsToCloud(): Promise<{
 
   // Ensure Firebase is initialized
   await initializeFirebase();
+
+  // By plain HTTPS first. On an iPhone the SDK's connection can be dead while
+  // ordinary requests work (see writeDocumentsDirectly); whatever this does
+  // not get into the cloud goes the SDK's way below.
+  let unsynced: Evaluation[];
+  let syncedCount = 0;
+  try {
+    unsynced = await getUnsyncedEvaluations();
+    if (unsynced.length === 0) return { success: true, syncedCount: 0 };
+    const direct = await sendMarksDirectly(unsynced);
+    syncedCount = direct.size;
+    unsynced = unsynced.filter((evaluation) => !direct.has(evaluation.id));
+    if (unsynced.length === 0) return { success: true, syncedCount };
+  } catch (error) {
+    console.error('Sending marks directly failed:', error);
+    return {
+      success: false,
+      syncedCount: 0,
+      error: error instanceof Error ? error.message : 'Unknown error',
+    };
+  }
+
   const firestore = getFirestoreInstance();
 
   if (!firestore) {
     return {
       success: false,
-      syncedCount: 0,
+      syncedCount,
       error: 'Firestore not available',
     };
   }
@@ -232,15 +291,8 @@ export async function syncEvaluationsToCloud(): Promise<{
     });
 
   try {
-    const unsynced = await getUnsyncedEvaluations();
-
-    if (unsynced.length === 0) {
-      return { success: true, syncedCount: 0 };
-    }
-
     // Use batch writes for efficiency (max 500 per batch)
     const batchSize = 500;
-    let syncedCount = 0;
     const refused: string[] = [];
 
     for (let i = 0; i < unsynced.length; i += batchSize) {
@@ -642,14 +694,27 @@ export async function fullSync(): Promise<{
     // device, and they used to wait behind the whole roster and every check-in
     // going up — on a slow connection, for ever.
 
-    // The admin PIN first: a tablet being set up needs it before anything
-    // else on this list is of any use to whoever is holding it.
-    await step('admin PIN', syncAdminCredential);
-
     // A station phone reads and writes only its own exam, and only its own
     // circuit's students (see StationScope). Read once, so the whole run
     // agrees on it.
     const scope = stationScope();
+
+    // A station phone's marks go before anything else, by plain HTTPS. Each
+    // step below can take its full time limit when the phone's SDK
+    // connection is dead — on an iPhone, minutes before the marks were even
+    // tried. The station's students come from the cloud, so there is nothing
+    // of its own to reconcile first; anything this misses goes in the marks
+    // step below.
+    if (scope) {
+      await step('marks, sent directly', async () => {
+        const unsent = await getUnsyncedEvaluations();
+        if (unsent.length > 0) await sendMarksDirectly(unsent);
+      });
+    }
+
+    // The admin PIN first: a tablet being set up needs it before anything
+    // else on this list is of any use to whoever is holding it.
+    await step('admin PIN', syncAdminCredential);
 
     // ── down ──
     const mergeResult = await step('exams down', mergeCloudExamsWithLocal);

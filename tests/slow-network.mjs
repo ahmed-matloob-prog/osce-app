@@ -75,7 +75,7 @@ await P.waitForTimeout(8000); // let the startup sync settle
 const written = [];
 P.on('request', (req) => {
   if (process.env.DEBUG_SLOW && /8080/.test(req.url())) console.log(`   [req] ${req.method()} ${req.url().slice(0, 110)}`);
-  if (!/Firestore\/Write\//.test(req.url()) || req.method() !== 'POST') return;
+  if (!/Firestore\/Write\/|documents:commit/.test(req.url()) || req.method() !== 'POST') return;
   let body = req.postData() ?? '';
   try { body = decodeURIComponent(body.replace(/\+/g, ' ')); } catch { /* keep raw */ }
   for (const m of body.matchAll(/documents\/(candidates|checkIns|circuits|evaluations|exams|config)\/([\w-]+)/g)) {
@@ -151,7 +151,10 @@ await putMark(MARK2);
 // Hold every write request open without ever answering it: a stalled link.
 const held = [];
 const WRITES = /Firestore\/Write\/channel/;
+// Marks also go by plain HTTPS; a dead link stalls that too.
+const DIRECT = /documents:commit/;
 await pctx.route(WRITES, (route) => { held.push(route); });
+await pctx.route(DIRECT, (route) => { held.push(route); });
 await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
 // The app syncs on opening; with writes held, that sync stalls.
 await P.waitForTimeout(3000);
@@ -169,9 +172,12 @@ check('within the time limit it stops trying, instead of hanging',
 check('and still says the mark has not reached the cloud',
   /1 mark\(s\) have not reached the cloud yet/.test(await P.locator('body').innerText()), true);
 check('the mark is not in the cloud', await inCloud(MARK2), false);
+check('and the card says why the last try failed',
+  /Last try: .*too slow to send marks/.test(await P.locator('body').innerText()), true);
 
 console.log('\n3. The connection comes back: the same mark goes up');
 await pctx.unroute(WRITES);
+await pctx.unroute(DIRECT);
 for (const r of held) await r.abort().catch(() => {});
 let arrived = false;
 for (let i = 0; i < 12 && !arrived; i++) {
@@ -193,6 +199,7 @@ const MARK4 = 'eeeeeeee-0000-0000-0000-0000000510a4';
 await putMark(MARK4);
 const held4 = [];
 await pctx.route(WRITES, (route) => { held4.push(route); });
+await pctx.route(DIRECT, (route) => { held4.push(route); });
 await fetch(`${FS}/evaluations/${MARK4}`, {
   method: 'PATCH',
   headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
@@ -212,6 +219,7 @@ for (let i = 0; i < 15 && !agreed; i++) {
 check('the phone finds out by asking, and lets the examiner clear', agreed, true);
 check('while its own upload was still held', held4.length > 0, true);
 await pctx.unroute(WRITES);
+await pctx.unroute(DIRECT);
 for (const r of held4) await r.abort().catch(() => {});
 
 console.log('\n5. A student registered at the station, while the roster download keeps failing');
@@ -292,6 +300,44 @@ check('with the name the examiner typed', doc6?.fields.name?.stringValue, 'Regis
 check('flagged for checking afterwards', doc6?.fields.provisional?.booleanValue, true);
 await pctx.unroute(LISTEN);
 for (const r of heldL6) await r.abort().catch(() => {});
+
+console.log('\n7. An iPhone whose SDK connection is dead, while ordinary requests work');
+// Rehearsal, 29 Nov 2026: a second iPhone kept a mark for good — Send now did
+// nothing — while the same phone could still look students up by plain HTTPS.
+// Here everything the SDK sends or reads is held; plain requests are not.
+const MARK7 = 'eeeeeeee-0000-0000-0000-0000000510a7';
+await putMark(MARK7);
+const held7 = [];
+const SDK = /Firestore\/(Write|Listen)\/channel/;
+await pctx.route(SDK, (route) => { held7.push(route); });
+await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
+let sent7 = false;
+for (let i = 0; i < 10 && !sent7; i++) {
+  await P.waitForTimeout(1500);
+  sent7 = await inCloud(MARK7);
+}
+check('the mark reaches the cloud anyway, within seconds', sent7, true);
+// Read the phone's own record: section 6 left a session open, so the station
+// shows its student list rather than the Clear card.
+const syncedOnPhone = () => P.evaluate((id) => new Promise((r) => {
+  const q = indexedDB.open('OSCEDatabase');
+  q.onsuccess = () => {
+    const g = q.result.transaction('evaluations').objectStore('evaluations').get(id);
+    g.onsuccess = () => r(g.result?.synced === true);
+  };
+}), MARK7);
+let cleared7 = false;
+for (let i = 0; i < 10 && !cleared7; i++) {
+  await P.waitForTimeout(1500);
+  cleared7 = await syncedOnPhone();
+}
+check('and the phone records it as sent, so it can be cleared', cleared7, true);
+const doc7 = await (await fetch(`${FS}/evaluations/${MARK7}`, { headers: { Authorization: 'Bearer owner' } })).json();
+check('stored as the SDK would store it (numbers, dates, the cloud\'s own clock)',
+  [doc7.fields?.totalScore?.integerValue, Boolean(doc7.fields?.startTime?.timestampValue),
+    Boolean(doc7.fields?.syncedAt?.timestampValue), doc7.fields?.synced?.booleanValue], ['4', true, true, true]);
+await pctx.unroute(SDK);
+for (const r of held7) await r.abort().catch(() => {});
 
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'}\n`);
 await browser.close();
