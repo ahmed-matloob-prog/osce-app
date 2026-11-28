@@ -214,6 +214,85 @@ check('while its own upload was still held', held4.length > 0, true);
 await pctx.unroute(WRITES);
 for (const r of held4) await r.abort().catch(() => {});
 
+console.log('\n5. A student registered at the station, while the roster download keeps failing');
+// Same rehearsal: the examiner registered a student at the station. The
+// roster download never finished on that phone, the roster upload is skipped
+// when it fails, so the student stayed on the phone — and Clear this device
+// only looked at marks.
+const WALKIN = 'aaaaaaaa-0000-0000-0000-000000009001';
+await P.evaluate((c) => new Promise((r) => {
+  const q = indexedDB.open('OSCEDatabase');
+  q.onsuccess = () => {
+    const tx = q.result.transaction('candidates', 'readwrite');
+    tx.objectStore('candidates').put(c);
+    tx.oncomplete = () => r(true);
+  };
+}), {
+  ...F.candidate(WALKIN, '9001', 'Walk-in Student'),
+  provisional: true, registeredAt: new Date(), registeredBy: 'Dr Slow', registeredWhere: 'station',
+});
+const LISTEN = /Firestore\/Listen\/channel/;
+const heldW = [], heldL = [];
+await pctx.route(WRITES, (route) => { heldW.push(route); });
+await pctx.route(LISTEN, (route) => { heldL.push(route); });
+await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
+await P.waitForTimeout(20000);
+const body5 = await P.locator('body').innerText();
+check('while nothing gets through, the box says the student has not reached the cloud',
+  /1 student\(s\) registered on this device have not reached the cloud/.test(body5), true);
+check('and Clear this device is not available',
+  await P.getByRole('button', { name: /^Clear this device$/ }).isDisabled(), true);
+
+// Uploads recover; the roster download still fails.
+await pctx.unroute(WRITES);
+for (const r of heldW) await r.abort().catch(() => {});
+const cloudHas = async (id) =>
+  (await fetch(`${FS}/candidates/${id}`, { headers: { Authorization: 'Bearer owner' } })).status === 200;
+let up = false;
+for (let i = 0; i < 10 && !up; i++) {
+  await P.getByRole('button', { name: /^Send now$/ }).click({ timeout: 1000 }).catch(() => {});
+  await P.waitForTimeout(6000);
+  up = await cloudHas(WALKIN);
+}
+check('the registered student reaches the cloud, though the roster download still fails', up, true);
+let green = false;
+for (let i = 0; i < 10 && !green; i++) {
+  await P.waitForTimeout(2000);
+  green = /All marks from this device have reached the cloud/.test(await P.locator('body').innerText());
+}
+check('and then the phone may be cleared', green, true);
+check('the roster download really was failing throughout', heldL.length > 0, true);
+await pctx.unroute(LISTEN);
+for (const r of heldL) await r.abort().catch(() => {});
+
+console.log('\n6. Registering a student at the station sends them to the cloud at once');
+// Not at the next sync, which reaches students last and, on a slow phone,
+// after minutes of downloading. The roster download is failing again here,
+// so only the immediate upload can get the student there in time.
+const heldL6 = [];
+await pctx.route(LISTEN, (route) => { heldL6.push(route); });
+await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
+await P.waitForTimeout(2500);
+await P.getByRole('button', { name: /^Start Session$/ }).click();
+await P.waitForTimeout(2500);
+await P.getByRole('button', { name: /Register them at this station/ }).click();
+await P.waitForTimeout(800);
+const form = P.locator('div.max-w-md', { has: P.getByRole('heading', { name: 'Register a student' }) });
+await form.getByPlaceholder('2024001').fill('9002');
+await form.locator('input').nth(1).fill('Registered At Station');
+await P.getByRole('button', { name: /^Register$/ }).click();
+const findInCloud = async (number) => {
+  const j = await (await fetch(`${FS}/candidates?pageSize=1000`, { headers: { Authorization: 'Bearer owner' } })).json();
+  return (j.documents ?? []).find((d) => d.fields.candidateNumber?.stringValue === number);
+};
+let doc6;
+for (let i = 0; i < 8 && !doc6; i++) { await P.waitForTimeout(1000); doc6 = await findInCloud('9002'); }
+check('the student is in the cloud within seconds of registering', Boolean(doc6), true);
+check('with the name the examiner typed', doc6?.fields.name?.stringValue, 'Registered At Station');
+check('flagged for checking afterwards', doc6?.fields.provisional?.booleanValue, true);
+await pctx.unroute(LISTEN);
+for (const r of heldL6) await r.abort().catch(() => {});
+
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'}\n`);
 await browser.close();
 process.exit(failures ? 1 : 0);

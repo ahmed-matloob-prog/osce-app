@@ -139,6 +139,8 @@ export default {
     confirm:
       'Remove the exam, the student list and the marks from this device?\n\nYour marks are safe in the cloud. This cannot be undone on this device.',
     stillUnsent: '{{count}} mark(s) still have not reached the cloud. Nothing was cleared.',
+    unsentStudents: '{{count}} student(s) registered on this device have not reached the cloud yet. Connect to the exam Wi-Fi and send them before clearing.',
+    stillUnsentStudents: '{{count}} student(s) registered on this device still have not reached the cloud. Nothing was cleared.',
     sessionActive: 'A session is still running. End it first.',
     working: 'Clearing this device…',
     doneTitle: 'This device has been cleared',
