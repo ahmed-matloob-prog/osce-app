@@ -4,11 +4,16 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useExamStore } from '../stores/examStore';
 import { useCheckInStore } from '../stores/checkInStore';
 import { useCandidateStore } from '../stores/candidateStore';
-import type { ExamTemplate, Circuit, Candidate } from '../types';
+import type { ExamTemplate, Circuit, Candidate, CheckIn as CheckInRecord } from '../types';
 import { validateQR, findCandidateByNumber, candidatesForExam } from '../utils/qrUtils';
 import CircuitListSheet from '../components/CircuitListSheet';
 import { getDeviceId } from '../utils/pinUtils';
-import { distributeIntoCircuits, removeCircuit } from '../services/circuitAssignment';
+import {
+  distributeIntoCircuits,
+  removeCircuit,
+  moveCheckInToCircuit,
+  marksForCandidate,
+} from '../services/circuitAssignment';
 
 // Lazy load QR scanner
 const QRScanner = lazy(() => import('../components/scanner/QRScanner'));
@@ -198,6 +203,58 @@ export default function CheckIn() {
       loadCircuits(selectedExam.id),
       loadAllCheckInsForExam(selectedExam.id),
     ]);
+  };
+
+  // Move one student to another circuit in a single step. Remove-then-check-in
+  // was two steps, and stopping after the first left a student in no circuit.
+  const handleMove = async (checkIn: CheckInRecord, toCircuitId: string) => {
+    if (!selectedExam || !selectedCircuit || !toCircuitId) return;
+    const to = circuits.find((c) => c.id === toCircuitId);
+    if (!to) return;
+    const marks = await marksForCandidate(selectedExam.id, checkIn.candidateId);
+    const question = t('checkIn.moveConfirm', {
+      defaultValue: 'Move {{name}} (#{{number}}) from Circuit {{from}} to Circuit {{to}}?',
+      name: checkIn.candidateName,
+      number: checkIn.candidateNumber,
+      from: selectedCircuit.circuitNumber,
+      to: to.circuitNumber,
+    });
+    const warning = marks > 0
+      ? '\n\n' + t('checkIn.moveHasMarks', {
+          defaultValue: 'This student already has {{count}} marks in this exam. Those marks stay as they are; only the stations still to come change.',
+          count: marks,
+        })
+      : '';
+    if (!confirm(question + warning)) return;
+
+    const result = await moveCheckInToCircuit(checkIn.id, toCircuitId);
+    await loadAllCheckInsForExam(selectedExam.id);
+    if (result.status === 'moved') {
+      setMessage({
+        type: 'success',
+        text: t('checkIn.moved', {
+          defaultValue: '{{name}} moved to Circuit {{to}}.',
+          name: checkIn.candidateName,
+          to: result.to,
+        }),
+      });
+    } else {
+      setMessage({ type: 'error', text: t('checkIn.moveFailed', 'Could not move this student. Reload the page and try again.') });
+    }
+    setTimeout(() => setMessage(null), 4000);
+  };
+
+  const handleRemove = (checkIn: CheckInRecord) => {
+    if (!selectedCircuit) return;
+    const ok = confirm(
+      t('checkIn.removeConfirm', {
+        defaultValue: 'Remove {{name}} (#{{number}}) from Circuit {{circuit}}?\n\nThey will be in no circuit until checked in again. To change circuit, use "Move to" instead.',
+        name: checkIn.candidateName,
+        number: checkIn.candidateNumber,
+        circuit: selectedCircuit.circuitNumber,
+      })
+    );
+    if (ok) undoCheckIn(checkIn.id);
   };
 
   // Handle QR scan. The scanner hands us the raw badge payload, which for
@@ -630,13 +687,31 @@ export default function CheckIn() {
                             </div>
                           </div>
                         </div>
-                        <button
-                          onClick={() => undoCheckIn(checkIn.id)}
-                          className="text-red-500 hover:text-red-700 text-sm px-2 py-1"
-                          title={t('checkIn.undo', 'Undo')}
-                        >
-                          {t('common.remove', 'Remove')}
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <select
+                            value=""
+                            onChange={(e) => handleMove(checkIn, e.target.value)}
+                            className="text-sm border border-gray-300 rounded-lg px-2 py-1 bg-white text-gray-700"
+                            aria-label={t('checkIn.moveTo', 'Move to…')}
+                          >
+                            <option value="">{t('checkIn.moveTo', 'Move to…')}</option>
+                            {circuits
+                              .filter((c) => c.id !== checkIn.circuitId)
+                              .sort((a, b) => a.circuitNumber - b.circuitNumber)
+                              .map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {t('checkIn.circuitN', 'Circuit {{number}}', { number: c.circuitNumber })}
+                                </option>
+                              ))}
+                          </select>
+                          <button
+                            onClick={() => handleRemove(checkIn)}
+                            className="text-red-500 hover:text-red-700 text-sm px-2 py-1"
+                            title={t('checkIn.undo', 'Undo')}
+                          >
+                            {t('common.remove', 'Remove')}
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>

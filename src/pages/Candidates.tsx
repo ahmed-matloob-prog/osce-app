@@ -4,7 +4,12 @@ import { useCandidateStore } from '../stores/candidateStore';
 import { useExamStore } from '../stores/examStore';
 import { candidatesForExam } from '../utils/qrUtils';
 import CandidateImportModal, { type ImportRow } from '../components/import/CandidateImportModal';
-import { assignCircuitsFromRoster } from '../services/circuitAssignment';
+import {
+  assignCircuitsFromRoster,
+  planCircuitMoves,
+  applyCircuitMoves,
+  type PlannedMove,
+} from '../services/circuitAssignment';
 import type { Candidate } from '../types';
 
 export default function Candidates() {
@@ -73,6 +78,33 @@ export default function Candidates() {
         )
       : null;
 
+    // Students the file now puts in a different circuit. Re-importing used to
+    // leave everyone already placed where they were, so the only way to move
+    // a batch was one student at a time on the check-in page. The list is shown
+    // before anything changes, and anyone with marks already is never moved.
+    let moved = 0;
+    let movesDeclined = false;
+    const plan = withCircuit.length
+      ? await planCircuitMoves(
+          examId,
+          withCircuit.map((r) => ({ candidateNumber: r.candidate.candidateNumber, circuit: r.circuit }))
+        )
+      : { moves: [], blocked: [] };
+    const describe = (m: PlannedMove) =>
+      `${m.candidateNumber}  ${m.candidateName}:  ${t('checkIn.circuitN', 'Circuit {{number}}', { number: m.from })} → ${m.to}`;
+    if (plan.moves.length > 0) {
+      const shown = plan.moves.slice(0, 25).map(describe).join('\n');
+      const more = plan.moves.length > 25 ? `\n… +${plan.moves.length - 25}` : '';
+      const ok = confirm(
+        `${t('candidates.movesConfirm', {
+          count: plan.moves.length,
+          defaultValue: 'This file puts {{count}} students in a different circuit:',
+        })}\n\n${shown}${more}\n\n${t('candidates.movesConfirmApply', 'Move them? (Cancel keeps everyone where they are.)')}`
+      );
+      if (ok) moved = await applyCircuitMoves(plan.moves);
+      else movesDeclined = true;
+    }
+
     // Say plainly what happened to every row. A silent "import successful"
     // after they were all skipped is how you find out on exam morning that
     // you loaded the wrong file.
@@ -114,15 +146,35 @@ export default function Candidates() {
           })
         );
       }
-      if (assignment.alreadyAssigned.length > 0) {
+      if (moved > 0) {
         parts.push(
-          t('candidates.circuitsAlready', {
-            count: assignment.alreadyAssigned.length,
-            defaultValue: '{{count}} were already assigned and were left where they are.',
+          t('candidates.movesDone', {
+            count: moved,
+            defaultValue: '{{count}} moved to a different circuit.',
           })
         );
       }
+      const unchanged = assignment.alreadyAssigned.length - moved;
+      if (unchanged > 0) {
+        parts.push(
+          t('candidates.circuitsAlready', {
+            count: unchanged,
+            defaultValue: '{{count}} were already assigned and were left where they are.',
+          }) + (movesDeclined ? ` ${t('candidates.movesDeclined', '(You chose not to move anyone.)')}` : '')
+        );
+      }
       lines.push(parts.join('\n'));
+    }
+
+    if (plan.blocked.length > 0) {
+      const shown = plan.blocked.slice(0, 10).map(describe).join('\n');
+      const more = plan.blocked.length > 10 ? `\n… +${plan.blocked.length - 10}` : '';
+      lines.push(
+        `${t('candidates.movesBlocked', {
+          count: plan.blocked.length,
+          defaultValue: '{{count}} not moved because they already have marks in this exam. Move them on the check-in page if you are sure:',
+        })}\n${shown}${more}`
+      );
     }
 
     alert(lines.join('\n\n'));
