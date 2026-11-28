@@ -59,6 +59,8 @@ interface ExamState {
   clearCurrentEvaluation: () => void;
 }
 
+const byCircuitNumber = (a: Circuit, b: Circuit) => a.circuitNumber - b.circuitNumber;
+
 export const useExamStore = create<ExamState>((set, get) => ({
   exams: [],
   deletedExams: [],
@@ -150,7 +152,11 @@ export const useExamStore = create<ExamState>((set, get) => ({
 
   // Load circuits for an exam
   loadCircuits: async (examId) => {
-    const circuits = (await db.circuits.where('examId').equals(examId).toArray()).filter((c) => !c.deleted);
+    // In circuit-number order. IndexedDB returns them by uuid, which put
+    // Circuit 10 first and scattered the rest across the check-in screen.
+    const circuits = (await db.circuits.where('examId').equals(examId).toArray())
+      .filter((c) => !c.deleted)
+      .sort(byCircuitNumber);
     set({ circuits });
   },
 
@@ -162,7 +168,7 @@ export const useExamStore = create<ExamState>((set, get) => ({
       updatedAt: new Date(),
     };
     await db.circuits.add(circuit);
-    set((state) => ({ circuits: [...state.circuits, circuit] }));
+    set((state) => ({ circuits: [...state.circuits, circuit].sort(byCircuitNumber) }));
     return circuit;
   },
 
