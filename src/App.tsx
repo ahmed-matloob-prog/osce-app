@@ -23,6 +23,7 @@ import RoleGate from './components/RoleGate';
 import StationCardLanding from './components/StationCardLanding';
 import ClearedScreen from './components/ClearedScreen';
 import { parseCard, isDeviceCleared, forgetDeviceCleared } from './utils/stationCard';
+import { setCardScope } from './db/sync';
 
 /**
  * Read once, at load. A scanned card is a full page load of /station?…, and the
@@ -35,6 +36,13 @@ const CARD_AT_START = parseCard(window.location.href);
  * somebody scans a card or chooses to set it up again.
  */
 if (CARD_AT_START) forgetDeviceCleared();
+
+// Until the card is dealt with, sync only what that station needs: its exam
+// and its circuit. The first sync on a fresh phone starts before the card
+// screen does, and used to download every student of every exam.
+if (CARD_AT_START) {
+  setCardScope({ examId: CARD_AT_START.examId, circuitNumber: CARD_AT_START.circuitNumber });
+}
 const CLEARED_AT_START = isDeviceCleared();
 
 /**
@@ -78,6 +86,7 @@ function App() {
         card={card}
         onDone={() => {
           window.history.replaceState(null, '', '/');
+          setCardScope(null);
           setCard(null);
         }}
       />

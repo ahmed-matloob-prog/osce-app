@@ -246,6 +246,10 @@ export default {
     findPlaceholder: 'College ID, or search by name',
     notOnRoster: 'Student not on the list?',
     registerHere: 'Register them at this station',
+    lookingUp: 'Checking…',
+    lookupOtherExam: 'College ID {{number}} belongs to {{name}}, who is not enrolled in this exam.',
+    lookupUnreachable: 'College ID {{number}} is not on this phone, and the cloud could not be checked. If the student is not on the list, register them at this station.',
+    lookupNotFound: 'No student with college ID {{number}} in this exam. If they are new, register them at this station.',
     // Circuit checking
     wrongCircuitTitle: 'Wrong circuit',
     wrongCircuitBody:

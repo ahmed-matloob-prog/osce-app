@@ -10,6 +10,7 @@ import { GLOBAL_RATING_LABELS, IDENTIFICATION_METHOD_LABELS } from '../types';
 import { validateQR, findCandidateByNumber, candidatesForExam } from '../utils/qrUtils';
 import { downloadBackup } from '../services/backupExporter';
 import { db } from '../db/schema';
+import { lookUpStudentInCloud } from '../db/sync';
 import type { Evaluation } from '../types';
 
 /** Where a student sits relative to the circuit this station belongs to. */
@@ -66,6 +67,7 @@ export default function ActiveExam() {
   } | null>(null);
   const [showManualEntry, setShowManualEntry] = useState(false);
   const [showAllCandidates, setShowAllCandidates] = useState(false);
+  const [lookingUp, setLookingUp] = useState(false);
   /** Marks already recorded at this station, so the same student is not scored twice by accident. */
   const [marksAtThisStation, setMarksAtThisStation] = useState<Evaluation[]>([]);
 
@@ -215,14 +217,56 @@ export default function ActiveExam() {
     setScanError(null);
   }, [pendingCandidate, currentStation, startEvaluation, circuitStatusFor, existingMarkFor]);
 
+  // A college ID that is not on this phone. A station phone holds only its own
+  // circuit's students, so a student sent from another circuit, or moved here
+  // since the last sync, is not on it — but is still a real student with a
+  // real record. Ask the cloud before saying "not found", so they are scored
+  // under that record rather than registered again as somebody new.
+  const findInCloud = useCallback(async (number: string, method: IdentificationMethod) => {
+    if (!currentSession?.examId) return;
+    setLookingUp(true);
+    setScanError(null);
+    try {
+      const result = await lookUpStudentInCloud(currentSession.examId, number);
+      if (result.status === 'found') {
+        await loadCandidates();
+        proposeCandidate(result.candidate, method);
+        return;
+      }
+      setSearchQuery(number);
+      setScanError(
+        result.status === 'other-exam'
+          ? t('exam.lookupOtherExam', {
+              defaultValue: 'College ID {{number}} belongs to {{name}}, who is not enrolled in this exam.',
+              number,
+              name: result.candidate.nameAr || result.candidate.name,
+            })
+          : result.status === 'unreachable'
+            ? t('exam.lookupUnreachable', {
+                defaultValue:
+                  'College ID {{number}} is not on this phone, and the cloud could not be checked. If the student is not on the list, register them at this station.',
+                number,
+              })
+            : t('exam.lookupNotFound', {
+                defaultValue:
+                  'No student with college ID {{number}} in this exam. If they are new, register them at this station.',
+                number,
+              })
+      );
+    } finally {
+      setLookingUp(false);
+    }
+  }, [currentSession?.examId, loadCandidates, proposeCandidate, t]);
+
   // Typing a full college ID resolves straight to one student; anything else
   // falls through to filtering the roster by name.
   const handleSearchSubmit = useCallback(() => {
     const query = searchQuery.trim();
-    if (!query) return;
+    if (!query || lookingUp) return;
     const match = findCandidateByNumber(examCandidates, query);
     if (match) proposeCandidate(match, 'typed-id');
-  }, [searchQuery, examCandidates, proposeCandidate]);
+    else if (/^\d+$/.test(query)) findInCloud(query, 'typed-id');
+  }, [searchQuery, lookingUp, examCandidates, proposeCandidate, findInCloud]);
 
   // Handle QR code scan result.
   //
@@ -253,8 +297,7 @@ export default function ActiveExam() {
     const candidate = findCandidateByNumber(examCandidates, result.data.candidateNumber);
 
     if (!candidate) {
-      setScanError(`No candidate with number ${result.data.candidateNumber}. Select from the list instead.`);
-      setSearchQuery(result.data.candidateNumber);
+      findInCloud(result.data.candidateNumber, 'scanned');
       return;
     }
 
@@ -265,7 +308,7 @@ export default function ActiveExam() {
     }
 
     proposeCandidate(candidate, 'scanned');
-  }, [examCandidates, exams, currentSession?.examId, currentExam?.name, proposeCandidate]);
+  }, [examCandidates, exams, currentSession?.examId, currentExam?.name, proposeCandidate, findInCloud]);
 
   const circuitCandidates = examUsesCheckIn && !showAllCandidates
     ? examCandidates.filter((c) => circuitStatusFor(c).kind === 'this-circuit')
@@ -633,10 +676,10 @@ export default function ActiveExam() {
               />
               <button
                 onClick={handleSearchSubmit}
-                disabled={!searchQuery.trim()}
+                disabled={!searchQuery.trim() || lookingUp}
                 className="px-4 py-2 bg-gray-800 hover:bg-gray-900 disabled:bg-gray-300 text-white rounded-lg font-medium transition-colors"
               >
-                {t('common.find', 'Find')}
+                {lookingUp ? t('exam.lookingUp', 'Checking…') : t('common.find', 'Find')}
               </button>
             </div>
 

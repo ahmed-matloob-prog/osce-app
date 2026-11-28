@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCandidateStore } from '../stores/candidateStore';
 import type { Candidate } from '../types';
+import { lookUpStudentInCloud } from '../db/sync';
 
 interface ManualRegistrationModalProps {
   /** The exam this student is being registered into. */
@@ -31,7 +32,7 @@ export default function ManualRegistrationModal({
   onRegistered,
 }: ManualRegistrationModalProps) {
   const { t } = useTranslation();
-  const { registerProvisional } = useCandidateStore();
+  const { registerProvisional, loadCandidates } = useCandidateStore();
 
   const [candidateNumber, setCandidateNumber] = useState('');
   const [name, setName] = useState('');
@@ -47,6 +48,13 @@ export default function ManualRegistrationModal({
     setIsSaving(true);
     setClash(null);
     try {
+      // A station phone holds only its own circuit, so a student from another
+      // circuit looks like nobody here. Ask the cloud first: if the college ID
+      // is a real student, they come onto this device and the check below
+      // offers them, instead of a second record being created. Offline, this
+      // finds nothing and registration goes ahead as before.
+      const found = await lookUpStudentInCloud(examId, candidateNumber);
+      if (found.status === 'found' || found.status === 'other-exam') await loadCandidates();
       const result = await registerProvisional({
         examId,
         candidateNumber,

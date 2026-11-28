@@ -202,6 +202,74 @@ export async function documentsInCloud(
   return found;
 }
 
+/** A Firestore REST value, as plain data. Timestamps become Dates. */
+function fromRestValue(value: Record<string, unknown>): unknown {
+  if ('stringValue' in value) return value.stringValue;
+  if ('booleanValue' in value) return value.booleanValue;
+  if ('integerValue' in value) return Number(value.integerValue);
+  if ('doubleValue' in value) return value.doubleValue;
+  if ('timestampValue' in value) return new Date(value.timestampValue as string);
+  if ('nullValue' in value) return null;
+  if ('arrayValue' in value) {
+    const values = (value.arrayValue as { values?: Record<string, unknown>[] }).values ?? [];
+    return values.map(fromRestValue);
+  }
+  if ('mapValue' in value) {
+    const fields = (value.mapValue as { fields?: Record<string, Record<string, unknown>> }).fields ?? {};
+    return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, fromRestValue(v)]));
+  }
+  return undefined;
+}
+
+/**
+ * Documents whose `field` equals `value`, asked by an ordinary HTTPS request.
+ *
+ * For a station phone looking up one student it does not hold — it downloads
+ * only its own circuit. A plain request answers in one round trip even on a
+ * connection where the SDK's streaming reads crawl. Returns null when the
+ * cloud cannot be asked (offline, too slow, refused), so the caller can say
+ * so rather than claim the student does not exist.
+ */
+export async function queryCloudByField(
+  collection: string,
+  field: string,
+  value: string,
+  timeoutMs: number
+): Promise<Record<string, unknown>[] | null> {
+  const user = auth?.currentUser;
+  if (!user) return null;
+  const database = `projects/${firebaseConfig.projectId}/databases/(default)`;
+  const root = import.meta.env.VITE_FIREBASE_EMULATOR === '1'
+    ? 'http://127.0.0.1:8080'
+    : 'https://firestore.googleapis.com';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const token = await user.getIdToken();
+    const res = await fetch(`${root}/v1/${database}/documents:runQuery`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: collection }],
+          where: { fieldFilter: { field: { fieldPath: field }, op: 'EQUAL', value: { stringValue: value } } },
+          limit: 10,
+        },
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, Record<string, unknown>> } }>;
+    return rows
+      .filter((r) => r.document)
+      .map((r) => fromRestValue({ mapValue: { fields: r.document!.fields ?? {} } }) as Record<string, unknown>);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Get Firebase app instance
  */
