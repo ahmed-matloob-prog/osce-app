@@ -202,6 +202,49 @@ export async function documentsInCloud(
   return found;
 }
 
+/**
+ * These documents, whole, read by an ordinary HTTPS request. Returns the
+ * ones found (as plain data, timestamps as Dates); an empty list if the cloud
+ * cannot be asked.
+ */
+export async function readDocumentsDirectly(
+  collection: string,
+  ids: string[],
+  timeoutMs: number
+): Promise<Record<string, unknown>[]> {
+  const out: Record<string, unknown>[] = [];
+  if (ids.length === 0 || !isFirebaseConfigured()) return out;
+  const database = `projects/${firebaseConfig.projectId}/databases/(default)`;
+  const root = import.meta.env.VITE_FIREBASE_EMULATOR === '1'
+    ? 'http://127.0.0.1:8080'
+    : 'https://firestore.googleapis.com';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const token = await restToken(timeoutMs);
+    if (!token) return out;
+    for (let i = 0; i < ids.length; i += 100) {
+      const res = await fetch(`${root}/v1/${database}/documents:batchGet`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          documents: ids.slice(i, i + 100).map((id) => `${database}/documents/${collection}/${id}`),
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) break;
+      for (const entry of (await res.json()) as Array<{ found?: { fields?: Record<string, Record<string, unknown>> } }>) {
+        if (entry.found) out.push(fromRestValue({ mapValue: { fields: entry.found.fields ?? {} } }) as Record<string, unknown>);
+      }
+    }
+  } catch {
+    // Offline, too slow or refused: return what was read so far.
+  } finally {
+    clearTimeout(timer);
+  }
+  return out;
+}
+
 /** A Firestore REST value, as plain data. Timestamps become Dates. */
 function fromRestValue(value: Record<string, unknown>): unknown {
   if ('stringValue' in value) return value.stringValue;

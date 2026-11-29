@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useExamStore } from '../stores/examStore';
 import { useCandidateStore } from '../stores/candidateStore';
 import { db } from '../db/schema';
-import { mergeCloudEvaluations } from '../db/sync';
+import { mergeCloudEvaluations, fetchStudentsFromCloud } from '../db/sync';
 import ReportSheet, { type ReportKind } from '../components/ReportSheet';
 // Reports are printed by the browser, not generated with jsPDF — its fonts
 // cannot represent Arabic, and every student here has an Arabic name. See
@@ -88,7 +88,14 @@ export default function Reports() {
         // fewer people than sat, and said nothing about it. A results document
         // that silently loses a candidate is the worst kind of wrong.
         const ids = [...new Set(evals.map((e) => e.candidateId))];
-        const rows = await db.candidates.bulkGet(ids);
+        let rows = await db.candidates.bulkGet(ids);
+        // Students this device does not have yet — walk-ins registered at a
+        // station since it last synced — are fetched from the cloud by id.
+        const missing = ids.filter((_, i) => !rows[i]);
+        if (missing.length > 0 && (await fetchStudentsFromCloud(missing)) > 0) {
+          rows = await db.candidates.bulkGet(ids);
+          loadCandidates();
+        }
         setExaminedCandidates(rows.filter((c): c is Candidate => Boolean(c)));
         // Marks whose student is not on this device at all. Usually means this
         // tablet has not pulled the roster yet, and the report would be
