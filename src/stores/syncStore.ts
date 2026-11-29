@@ -190,6 +190,16 @@ export async function initSyncListeners() {
     useSyncStore.setState({ isOnline: false });
   });
 
+  // An app in the background — an iPhone in a pocket — can miss the 'online'
+  // event, and then believed it was offline until reopened: no automatic
+  // send, Send now greyed out. Ask again whenever it comes back on screen.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    const current = useSyncStore.getState();
+    current.checkOnlineStatus();
+    current.updatePendingCount().then(() => useSyncStore.getState().syncInBackground(), () => {});
+  });
+
   // A late acknowledgement can record marks as sent after a sync has already
   // given up waiting; recount so the screen does not keep calling them unsent.
   window.addEventListener(MARKS_SENT_EVENT, () => {
@@ -208,6 +218,7 @@ export async function initSyncListeners() {
   // somebody reloads it — a whole circuit's marks sitting in one place.
   setInterval(() => {
     const current = useSyncStore.getState();
+    current.checkOnlineStatus(); // in case the 'online' event was missed
     if (current.pendingCount > 0) current.syncInBackground();
     else current.updatePendingCount().catch(() => {});
   }, BACKGROUND_SYNC_INTERVAL_MS);
