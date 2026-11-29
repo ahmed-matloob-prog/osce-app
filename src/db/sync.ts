@@ -20,6 +20,7 @@ import {
   documentsInCloud,
   queryCloudByField,
   writeDocumentsDirectly,
+  readDocumentsDirectly,
 } from '../services/firebase';
 import {
   db,
@@ -473,6 +474,22 @@ export async function lookUpStudentInCloud(examId: string, typedNumber: string):
   return local.examIds?.includes(examId)
     ? { status: 'found', candidate: local }
     : { status: 'other-exam', candidate: local };
+}
+
+/**
+ * Fetch these students from the cloud by id and add them to this device —
+ * for Reports, which gets every device's marks from the cloud but used to
+ * name their students only from this device's roster. A walk-in registered
+ * at a station since the organiser's last sync was then "not on this
+ * device". Removed students are fetched too: their marks still count.
+ * Returns how many were found.
+ */
+export async function fetchStudentsFromCloud(ids: string[]): Promise<number> {
+  if (ids.length === 0 || !isFirebaseConfigured()) return 0;
+  await initializeFirebase();
+  const rows = await readDocumentsDirectly(COLLECTIONS.candidates, ids, limitMs(STEP_LIMIT_MS));
+  if (rows.length > 0) await mergeCandidates(rows);
+  return rows.length;
 }
 
 /**

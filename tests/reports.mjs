@@ -215,6 +215,37 @@ check('and the student came down with them',
 check('so nothing is reported as missing',
   /belong to students not on this device/.test(adminBody), false);
 
+console.log('\n7. A walk-in registered at a station after this device last synced');
+// Rehearsal, 29 Nov 2026: the organiser's Reports said "1 mark(s) belong to
+// students not on this device" for a walk-in the cloud already held. The
+// marks came from the cloud; the students only from this device's roster.
+const FS = 'http://127.0.0.1:8080/v1/projects/osce-emulator/databases/(default)/documents';
+const now = new Date().toISOString();
+const put = (path, fields) => fetch(`${FS}/${path}`, {
+  method: 'PATCH', headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
+  body: JSON.stringify({ fields }),
+});
+const WALKIN = 'aaaaaaaa-0000-0000-0000-00000000w007';
+await put(`candidates/${WALKIN}`, {
+  id: { stringValue: WALKIN }, candidateNumber: { stringValue: '7007' }, name: { stringValue: 'Walk-in Seven' },
+  examIds: { arrayValue: { values: [{ stringValue: F.EXAM_ID }] } }, provisional: { booleanValue: true },
+  updatedAt: { timestampValue: now }, registeredAt: { timestampValue: now },
+});
+await put('evaluations/eval-walkin-7', {
+  id: { stringValue: 'eval-walkin-7' }, examId: { stringValue: F.EXAM_ID }, circuitId: { stringValue: CIRCUIT },
+  candidateId: { stringValue: WALKIN }, stationId: { stringValue: 'st-1' }, examinerName: { stringValue: 'Dr Walk' },
+  identifiedBy: { stringValue: 'manual' }, scores: { arrayValue: { values: [] } },
+  totalScore: { integerValue: '3' }, maxPossibleScore: { integerValue: '4' },
+  startTime: { timestampValue: now }, endTime: { timestampValue: now }, synced: { booleanValue: true },
+});
+await adminPage.getByRole('button', { name: /^Refresh$/ }).or(adminPage.getByText(/^Refresh$/)).first().click();
+await adminPage.waitForTimeout(5000);
+const body7 = await adminPage.locator('body').innerText();
+console.log('   admin device sees: ' + (body7.match(/[0-9]+ evaluations found[^\n]*/) || ['nothing'])[0]);
+check('the new mark is counted', /3 evaluations found/.test(body7), true);
+check('and its student is fetched from the cloud, not reported missing',
+  [/2 candidates/.test(body7), /belong to students not on this device/.test(body7)], [true, false]);
+
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'}\n`);
 await browser.close();
 process.exit(failures ? 1 : 0);
