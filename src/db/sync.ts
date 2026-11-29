@@ -486,10 +486,21 @@ export async function lookUpStudentInCloud(examId: string, typedNumber: string):
  */
 export function uploadRegistration(candidate: Candidate): void {
   if (!isFirebaseConfigured()) return;
-  withTimeout(syncCandidatesToCloud([candidate]), limitMs(STEP_LIMIT_MS), 'Sending a new student')
-    .then((result) => {
-      if (!result.success) console.warn('New student not sent yet; the next sync will retry:', result.error);
-    })
+  // By plain HTTPS first, like the marks: on an iPhone the SDK's connection
+  // can be dead for minutes. The SDK writes the same whole record, so this is
+  // the same upload by another road; it is the fallback if this one fails.
+  const viaSdk = () =>
+    withTimeout(syncCandidatesToCloud([candidate]), limitMs(STEP_LIMIT_MS), 'Sending a new student')
+      .then((result) => {
+        if (!result.success) console.warn('New student not sent yet; the next sync will retry:', result.error);
+      });
+  writeDocumentsDirectly(
+    COLLECTIONS.candidates,
+    [{ id: candidate.id, data: stripUndefined(candidate as unknown as Record<string, unknown>) }],
+    null,
+    limitMs(STEP_LIMIT_MS)
+  )
+    .then(({ written }) => (written.includes(candidate.id) ? undefined : viaSdk()))
     .catch((error) => console.warn('New student not sent yet; the next sync will retry:', error));
 }
 
@@ -747,7 +758,16 @@ export async function fullSync(): Promise<{
       // The full roster upload below carries them — but a station's only
       // covers its own circuit, and a walk-in is checked into none.
       if (rosterDown && !scope) return;
-      const missing = await registrationsNotInCloud();
+      let missing = await registrationsNotInCloud();
+      if (missing.length === 0) return;
+      // Plain HTTPS first, as for the marks; the SDK for whatever is left.
+      const { written } = await writeDocumentsDirectly(
+        COLLECTIONS.candidates,
+        missing.map((c) => ({ id: c.id, data: stripUndefined(c as unknown as Record<string, unknown>) })),
+        null,
+        limitMs(STEP_LIMIT_MS)
+      );
+      missing = missing.filter((c) => !written.includes(c.id));
       if (missing.length > 0) mustSucceed(await syncCandidatesToCloud(missing));
     });
 

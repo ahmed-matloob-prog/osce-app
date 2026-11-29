@@ -242,6 +242,7 @@ await P.evaluate((c) => new Promise((r) => {
 const LISTEN = /Firestore\/Listen\/channel/;
 const heldW = [], heldL = [];
 await pctx.route(WRITES, (route) => { heldW.push(route); });
+await pctx.route(DIRECT, (route) => { heldW.push(route); }); // the plain-HTTPS road too
 await pctx.route(LISTEN, (route) => { heldL.push(route); });
 await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
 await P.waitForTimeout(20000);
@@ -253,6 +254,7 @@ check('and Clear this device is not available',
 
 // Uploads recover; the roster download still fails.
 await pctx.unroute(WRITES);
+await pctx.unroute(DIRECT);
 for (const r of heldW) await r.abort().catch(() => {});
 const cloudHas = async (id) =>
   (await fetch(`${FS}/candidates/${id}`, { headers: { Authorization: 'Bearer owner' } })).status === 200;
@@ -338,6 +340,82 @@ check('stored as the SDK would store it (numbers, dates, the cloud\'s own clock)
     Boolean(doc7.fields?.syncedAt?.timestampValue), doc7.fields?.synced?.booleanValue], ['4', true, true, true]);
 await pctx.unroute(SDK);
 for (const r of held7) await r.abort().catch(() => {});
+
+console.log('\n8. A mark scored while a sync is still stuck downloading');
+// Rehearsal, 29 Nov 2026, after the fix above: an iPhone's mark still took
+// 3 minutes. The sync started when the session opened was still waiting on
+// its downloads, and a new sync — the one that would send the mark — is not
+// started while another runs. The mark now leaves on Submit, on its own.
+await P.evaluate(() => localStorage.setItem('osce.test.syncTimeoutMs', '60000'));
+const held8 = [];
+await pctx.route(SDK, (route) => { held8.push(route); });
+await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
+await P.waitForTimeout(3000);
+if (await P.getByRole('button', { name: /^Start Session$/ }).count()) {
+  await P.getByRole('button', { name: /^Start Session$/ }).click();
+  await P.waitForTimeout(2000);
+}
+await P.getByRole('button', { name: /Student 12 / }).first().click();
+await P.waitForTimeout(1200);
+await P.getByRole('button', { name: /Start scoring|Score again/i }).first().click();
+await P.waitForTimeout(1200);
+for (const b of await P.getByRole('button', { name: /^Done$/ }).all()) await b.click().catch(() => {});
+await P.waitForTimeout(500);
+await P.getByRole('button', { name: /Submit Evaluation/i }).click();
+const submittedAt = Date.now();
+const mark8 = async () => P.evaluate(() => new Promise((r) => {
+  const q = indexedDB.open('OSCEDatabase');
+  q.onsuccess = () => {
+    const g = q.result.transaction('evaluations').objectStore('evaluations').getAll();
+    g.onsuccess = () => r(g.result.filter((e) => e.candidateId === 'aaaaaaaa-0000-0000-0000-000000000012')
+      .sort((a, b) => new Date(b.endTime) - new Date(a.endTime))[0]?.id ?? null);
+  };
+}));
+let id8 = null;
+let sent8 = false;
+for (let i = 0; i < 16 && !sent8; i++) {
+  await P.waitForTimeout(500);
+  id8 = id8 ?? await mark8();
+  sent8 = Boolean(id8) && await inCloud(id8);
+}
+const seconds8 = Math.round((Date.now() - submittedAt) / 1000);
+console.log(`   (in the cloud ${seconds8} s after Submit)`);
+check('the mark is in the cloud within seconds of Submit', sent8, true);
+check('while the SDK connection was held, so the sync was stuck', held8.length > 0, true);
+
+console.log('\n9. Send now, pressed while that sync is still stuck');
+const MARK9 = 'eeeeeeee-0000-0000-0000-0000000510a9';
+// End the scoring session, so the station shows the card with Send now.
+await P.evaluate(() => new Promise((r) => {
+  const q = indexedDB.open('OSCEDatabase');
+  q.onsuccess = () => {
+    const tx = q.result.transaction('examSessions', 'readwrite');
+    const s = tx.objectStore('examSessions');
+    const g = s.getAll();
+    g.onsuccess = () => { for (const x of g.result) s.put({ ...x, isActive: false }); };
+    tx.oncomplete = () => r(true);
+  };
+}));
+await P.goto(`${BASE}/session/setup`, { waitUntil: 'domcontentloaded' });
+// The sync that starts on opening sends any waiting marks first, so this one
+// arrives after it, while that sync is still stuck on its downloads.
+await P.waitForTimeout(4000);
+await putMark(MARK9);
+await P.evaluate(() => window.dispatchEvent(new Event('osce:marks-sent'))); // recount
+await P.waitForTimeout(1000);
+const sendBtn = P.getByRole('button', { name: /^(Send now|Sending…)$/ });
+check('the stuck sync is still running', await P.getByRole('button', { name: /^Sending…$/ }).count(), 1);
+check('the button can be pressed though a sync is busy', await sendBtn.isEnabled().catch(() => false), true);
+await sendBtn.click().catch(() => {});
+let sent9 = false;
+for (let i = 0; i < 12 && !sent9; i++) {
+  await P.waitForTimeout(500);
+  sent9 = await inCloud(MARK9);
+}
+check('the mark goes up straight away', sent9, true);
+await pctx.unroute(SDK);
+for (const r of held8) await r.abort().catch(() => {});
+await P.evaluate(() => localStorage.setItem('osce.test.syncTimeoutMs', '4000'));
 
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'}\n`);
 await browser.close();

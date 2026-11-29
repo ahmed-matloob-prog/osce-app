@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db/schema';
 import { useSyncStore } from './syncStore';
+import { sendMarksDirectly } from '../db/sync';
+import { isFirebaseConfigured } from '../services/firebase';
 import type {
   ExamTemplate,
   Station,
@@ -341,6 +343,13 @@ export const useExamStore = create<ExamState>((set, get) => ({
 
     await db.evaluations.add(finalEvaluation);
     set({ currentEvaluation: null });
+
+    // Send this mark straight away, by plain HTTPS, whether or not a sync is
+    // running. A sync already under way (downloads on a slow phone can take
+    // minutes) used to make the next one wait, and the mark with it: 3 min on
+    // an iPhone, 29 Nov 2026. Not awaited; if it fails the sync below or the
+    // next one sends it.
+    if (isFirebaseConfigured()) void sendMarksDirectly([finalEvaluation]);
 
     // Get a second copy off this device as soon as possible, without making
     // the examiner wait for it. Not awaited: the mark is already durable in

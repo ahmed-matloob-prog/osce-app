@@ -4,7 +4,7 @@ import { useSyncStore } from '../stores/syncStore';
 import { getActiveSession, getUnsyncedEvaluations } from '../db/schema';
 import { downloadBackup } from '../services/backupExporter';
 import { markDeviceForClearing } from '../utils/stationCard';
-import { registrationsNotInCloud } from '../db/sync';
+import { registrationsNotInCloud, sendMarksDirectly } from '../db/sync';
 
 /**
  * The way off a station at the end of the day, for an examiner's own phone.
@@ -23,6 +23,7 @@ export default function ClearDeviceCard() {
   // Students registered at this station that the cloud does not hold yet,
   // checked with the cloud directly after every sync.
   const [unsentStudents, setUnsentStudents] = useState(0);
+  const [sendingDirect, setSendingDirect] = useState(false);
 
   useEffect(() => {
     updatePendingCount();
@@ -70,6 +71,22 @@ export default function ClearDeviceCard() {
 
   const blocked = pendingCount > 0 || unsentStudents > 0;
 
+  // The marks go first and straight to the cloud, even while a background
+  // sync is still busy downloading — that used to grey this button out for
+  // minutes on a slow phone. Then a full sync for anything else.
+  const sendNow = async () => {
+    if (sendingDirect) return;
+    setSendingDirect(true);
+    try {
+      const unsent = await getUnsyncedEvaluations();
+      if (unsent.length > 0) await sendMarksDirectly(unsent);
+      await updatePendingCount();
+    } finally {
+      setSendingDirect(false);
+    }
+    if (!useSyncStore.getState().isSyncing) await syncNow();
+  };
+
   return (
     <div className="mt-6 bg-white rounded-2xl border border-gray-200 p-5 text-left">
       <h2 className="font-semibold text-gray-900">{t('clear.title')}</h2>
@@ -97,11 +114,11 @@ export default function ClearDeviceCard() {
       <div className="mt-4 flex flex-wrap gap-2">
         {blocked && (
           <button
-            onClick={() => syncNow()}
-            disabled={!isOnline || isSyncing}
+            onClick={() => void sendNow()}
+            disabled={!isOnline || sendingDirect}
             className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white text-sm font-medium"
           >
-            {isSyncing ? t('clear.sending') : t('clear.sendNow')}
+            {isSyncing || sendingDirect ? t('clear.sending') : t('clear.sendNow')}
           </button>
         )}
         <button
