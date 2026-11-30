@@ -230,6 +230,8 @@ export default {
     notes: 'Notes',
     totalScore: 'Total Score',
     submitEvaluation: 'Submit Evaluation',
+    scoreEveryItem_one: 'Score every item before submitting. Not scored yet: item {{numbers}}. If the student did not do it, tap 0.',
+    scoreEveryItem_other: 'Score every item before submitting. Not scored yet: items {{numbers}}. If the student did not do them, tap 0.',
     nextCandidate: 'Next Candidate',
     timeRemaining: 'Time Remaining',
     timeUp: 'Time Up!',
@@ -366,7 +368,7 @@ export default {
     checklistItem: 'Checklist item',
     correctionTitle: '{{count}} mark(s) were re-scored deliberately',
     correctionBody:
-      'The examiner was shown the earlier mark and scored again, so the later one is the intended result. Both are kept.',
+      'The examiner was shown the earlier mark and scored again, so the later one is the intended result and is the one counted. Both are kept.',
     pulling: 'Fetching results from other tablets...',
     refresh: 'Refresh',
     offlineResults:
@@ -375,8 +377,23 @@ export default {
     marksCount: '{{count}} marks',
     duplicateTitle: '{{count}} student(s) scored more than once at the same station',
     duplicateBody:
-      'Both marks are stored and both are counted in the totals. Decide which one stands before publishing these results.',
+      'Both marks are stored and both are counted in the totals. Decide which one stands before publishing these results: tap “Don’t count” on the other.',
     unknownStudent: 'Unknown student',
+    status: {
+      counted: 'Counted',
+      replaced: 'Replaced by the re-score at {{time}}',
+      notCounted: 'Not counted: {{reason}} ({{when}})',
+      needsDecision: 'Counted — another mark also counts: decide which stands',
+    },
+    dontCount: "Don't count",
+    countAgain: 'Count again',
+    reasonPrompt: 'Why should this mark not count? For example: rehearsal test, wrong student.',
+    reasonAgainPrompt: 'Why should this mark count again?',
+    setAsideTitle: '{{count}} mark(s) not counted',
+    setAsideBody: 'An organiser decided these do not count. They stay in the record and in the Mark history sheet of the Excel download.',
+    notCountedCount: '{{count}} more not counted',
+    noCountedMark: 'no mark counted',
+    marksOfStudent: 'Marks for this student',
     emptyTitle: 'No marks recorded for this exam yet',
     emptyBody:
       'Reports are built from examiner marks. Once a station has scored its first candidate and that tablet has synced, the results will appear here.',

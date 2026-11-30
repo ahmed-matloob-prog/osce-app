@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useExamStore } from '../stores/examStore';
 import { useCandidateStore } from '../stores/candidateStore';
 import { db } from '../db/schema';
 import { mergeCloudEvaluations, fetchStudentsFromCloud } from '../db/sync';
 import ReportSheet, { type ReportKind } from '../components/ReportSheet';
+import { markStates, timeOf, type MarkState } from '../services/markStatus';
 // Reports are printed by the browser, not generated with jsPDF — its fonts
 // cannot represent Arabic, and every student here has an Arabic name. See
 // components/ReportSheet.
@@ -13,10 +14,11 @@ import {
   exportCandidateToExcel,
 } from '../services/excelExporter';
 import type { Evaluation, Circuit, Candidate } from '../types';
+import type { MarkHistoryRow } from '../services/excelExporter';
 
 export default function Reports() {
   const { t } = useTranslation();
-  const { exams, loadExams } = useExamStore();
+  const { exams, loadExams, decideMark } = useExamStore();
   const { candidates, loadCandidates } = useCandidateStore();
 
   const [selectedExamId, setSelectedExamId] = useState<string>('');
@@ -123,46 +125,102 @@ export default function Reports() {
     examinedCandidates.find((c) => c.id === selectedCandidateId) ??
     candidates.find((c) => c.id === selectedCandidateId);
 
-  // Everyone with a mark in this exam, roster or not.
-  const evaluatedCandidates = examinedCandidates;
+  // Which marks count. Every mark stays in `evaluations` — the record — and
+  // results are built from `counted`: a mark re-scored at the station is
+  // replaced by the re-score, and an organiser can set a mark aside (a
+  // rehearsal mark, the wrong student). See services/markStatus.
+  const states = useMemo(() => markStates(evaluations, selectedExam), [evaluations, selectedExam]);
+  const counted = useMemo(
+    () => evaluations.filter((e) => states.get(e.id)?.status === 'counted'),
+    [evaluations, states]
+  );
+  const notCounted = evaluations.length - counted.length;
 
-  // The same student scored more than once at the same station.
-  //
-  // Nothing stops an examiner scoring a candidate twice — a mis-scan, a
-  // re-scan after a correction, or simply picking the wrong name and fixing it
-  // by doing it again. Both marks are stored, both go into the totals, and
-  // until now nothing anywhere said so. Somebody has to decide which one
-  // counts, and they can only do that if they know it happened.
-  const duplicateMarks = (() => {
+  // Everyone with a counted mark in this exam, roster or not.
+  const evaluatedCandidates = useMemo(() => {
+    const ids = new Set(counted.map((e) => e.candidateId));
+    return examinedCandidates.filter((c) => ids.has(c.id));
+  }, [counted, examinedCandidates]);
+
+  // Marks with a story: the same student scored more than once at the same
+  // station, or a mark that does not count. Nothing stops an examiner scoring
+  // a candidate twice — a mis-scan, a re-score after a mistake, the wrong name
+  // picked and fixed by doing it again. Every one of these is shown, and kept.
+  const markGroups = (() => {
     const byStudentStation = new Map<string, Evaluation[]>();
     for (const e of evaluations) {
       const key = `${e.candidateId}|${e.stationId}`;
       byStudentStation.set(key, [...(byStudentStation.get(key) ?? []), e]);
     }
     return [...byStudentStation.values()]
-      .filter((group) => group.length > 1)
+      .filter((group) => group.length > 1 || group.some((m) => states.get(m.id)?.status !== 'counted'))
       .map((group) => {
-        const marks = group.sort((a, b) => a.startTime.getTime() - b.startTime.getTime());
-        // Did the examiner know? A mark that names the one before it was
-        // entered by someone who had just been shown that mark and chose to
-        // score again — a correction. A pair where neither names the other is a
-        // duplicate nobody saw, and only a person can decide which stands.
-        const superseded = new Set(marks.map((m) => m.supersedes).filter(Boolean));
-        const deliberate = marks.some((m) => m.supersedes);
+        const marks = group.sort((a, b) => timeOf(a.startTime) - timeOf(b.startTime));
         return {
           candidate: examinedCandidates.find((c) => c.id === marks[0].candidateId),
           marks,
-          deliberate,
-          replaced: superseded,
+          // Two marks both counting: only a person can say which stands.
+          needsDecision: marks.filter((m) => states.get(m.id)?.status === 'counted').length > 1,
+          rescored: marks.some((m) => states.get(m.id)?.status === 'replaced'),
         };
       });
   })();
 
-  const unnoticedDuplicates = duplicateMarks.filter((d) => !d.deliberate);
-  const corrections = duplicateMarks.filter((d) => d.deliberate);
+  const unnoticedDuplicates = markGroups.filter((g) => g.needsDecision);
+  const corrections = markGroups.filter((g) => !g.needsDecision && g.rescored);
+  const setAside = markGroups.filter((g) => !g.needsDecision && !g.rescored);
+
+  const when = (value: unknown) =>
+    new Date(timeOf(value)).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  const describe = (state: MarkState | undefined) =>
+    !state || state.status === 'counted'
+      ? t('reports.status.counted', 'Counted')
+      : state.status === 'replaced'
+        ? t('reports.status.replaced', {
+            defaultValue: 'Replaced by the re-score at {{time}}',
+            time: new Date(timeOf(state.by.startTime)).toLocaleTimeString(),
+          })
+        : t('reports.status.notCounted', {
+            defaultValue: 'Not counted: {{reason}} ({{when}})',
+            reason: state.decision.reason,
+            when: when(state.decision.decidedAt),
+          });
+
+  /** Set a mark aside, or count it again. Asks why; the answer is kept. */
+  const decide = async (evaluation: Evaluation, countIt: boolean) => {
+    const reason = window.prompt(
+      countIt
+        ? t('reports.reasonAgainPrompt', 'Why should this mark count again?')
+        : t('reports.reasonPrompt', 'Why should this mark not count? For example: rehearsal test, wrong student.')
+    );
+    if (!reason || !reason.trim() || !selectedExam) return;
+    await decideMark(selectedExam.id, evaluation.id, countIt, reason);
+  };
+
+  /** Every mark that has a story, for the Mark history sheet. */
+  const historyRows = (): MarkHistoryRow[] =>
+    markGroups.flatMap((g) =>
+      g.marks.map((m) => {
+        const state = states.get(m.id);
+        const station = selectedExam?.stations.find((st) => st.id === m.stationId);
+        return {
+          collegeId: g.candidate?.candidateNumber ?? '',
+          name: g.candidate?.name ?? '',
+          station: station?.name ?? m.stationId,
+          examiner: m.examinerName,
+          scoredAt: new Date(timeOf(m.endTime ?? m.startTime)),
+          score: m.totalScore,
+          max: m.maxPossibleScore,
+          status: g.needsDecision && state?.status === 'counted'
+            ? t('reports.status.needsDecision', 'Counted — another mark also counts: decide which stands')
+            : describe(state),
+          decidedBy: state?.status === 'not-counted' ? state.decision.decidedBy : '',
+        };
+      })
+    );
 
   // Get evaluations for selected candidate
-  const candidateEvaluations = evaluations.filter(
+  const candidateEvaluations = counted.filter(
     (e) => e.candidateId === selectedCandidateId
   );
 
@@ -173,7 +231,7 @@ export default function Reports() {
       return;
     }
 
-    exportCohortToExcel(selectedExam, evaluatedCandidates, evaluations, circuits);
+    exportCohortToExcel(selectedExam, evaluatedCandidates, counted, circuits, historyRows());
   };
 
   // Excel export - Candidate
@@ -219,8 +277,13 @@ export default function Reports() {
             ) : (
               <span>
                 {t('reports.evaluationCount', '{{count}} evaluations found', {
-                  count: evaluations.length,
+                  count: counted.length,
                 })}
+                {notCounted > 0 &&
+                  ` (${t('reports.notCountedCount', {
+                    defaultValue: '{{count}} more not counted',
+                    count: notCounted,
+                  })})`}
                 {' • '}
                 {t('reports.candidateCount', '{{count}} candidates', {
                   count: evaluatedCandidates.length,
@@ -265,36 +328,48 @@ export default function Reports() {
         </div>
       )}
 
-      {/* One student, one station, two marks. Which counts is not the app's
-          decision to make, but hiding it is not an option either. */}
-      {duplicateMarks.length > 0 &&
+      {/* Marks with a story: scored twice, re-scored, or set aside. Which
+          counts is shown, and every mark stays in the record. */}
+      {markGroups.length > 0 &&
         (() => {
           const stationName = (id: string) =>
             selectedExam?.stations.find((st) => st.id === id)?.name ?? id;
 
           // Tailwind only keeps classes it can see written out, so the colour
           // is passed as a whole class name rather than built from a fragment.
-          const list = (group: typeof duplicateMarks, toneClass: string) => (
-            <ul className={`mt-3 space-y-2 text-sm ${toneClass}`}>
-              {group.map(({ candidate, marks, replaced }) => (
+          const list = (groups: typeof markGroups, toneClass: string) => (
+            <ul className={`mt-3 space-y-3 text-sm ${toneClass}`}>
+              {groups.map(({ candidate, marks }) => (
                 <li key={marks[0].id}>
                   <span className="font-medium">
                     {candidate?.candidateNumber ?? t('reports.unknownStudent')}
                   </span>
                   {candidate?.name ? ` — ${candidate.name}` : ''}
-                  <span className="block">
-                    {stationName(marks[0].stationId)}:{' '}
-                    {marks.map((m, i) => (
-                      <span
-                        key={m.id}
-                        className={replaced.has(m.id) ? 'line-through opacity-60' : 'font-medium'}
-                      >
-                        {i > 0 ? '  →  ' : ''}
-                        {m.totalScore}/{m.maxPossibleScore} ({m.examinerName},{' '}
-                        {new Date(m.startTime).toLocaleTimeString()})
-                      </span>
-                    ))}
-                  </span>
+                  {' · '}
+                  {stationName(marks[0].stationId)}
+                  <ul className="mt-1 space-y-1">
+                    {marks.map((m) => {
+                      const state = states.get(m.id);
+                      const counts = state?.status === 'counted';
+                      return (
+                        <li key={m.id} className="flex flex-wrap items-center gap-x-2">
+                          <span className={counts ? 'font-medium' : 'line-through opacity-60'}>
+                            {m.totalScore}/{m.maxPossibleScore} ({m.examinerName},{' '}
+                            {new Date(timeOf(m.startTime)).toLocaleTimeString()})
+                          </span>
+                          <span className="text-xs">{describe(state)}</span>
+                          {state?.status !== 'replaced' && (
+                            <button
+                              onClick={() => decide(m, !counts)}
+                              className="text-xs underline underline-offset-2"
+                            >
+                              {counts ? t('reports.dontCount', "Don't count") : t('reports.countAgain', 'Count again')}
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </li>
               ))}
             </ul>
@@ -302,7 +377,7 @@ export default function Reports() {
 
           return (
             <>
-              {/* Nobody saw these happen. Someone has to decide. */}
+              {/* Two marks both counting. Someone has to decide. */}
               {unnoticedDuplicates.length > 0 && (
                 <div className="bg-red-50 border border-red-200 rounded-xl p-4 mb-4">
                   <p className="text-sm font-medium text-red-900">
@@ -323,6 +398,22 @@ export default function Reports() {
                   </p>
                   <p className="text-sm text-amber-900 mt-1">{t('reports.correctionBody')}</p>
                   {list(corrections, 'text-amber-900')}
+                </div>
+              )}
+
+              {/* Set aside by an organiser, with the reason they gave. */}
+              {setAside.length > 0 && (
+                <div className="bg-gray-50 border border-gray-200 rounded-xl p-4 mb-4">
+                  <p className="text-sm font-medium text-gray-900">
+                    {t('reports.setAsideTitle', {
+                      defaultValue: '{{count}} mark(s) not counted',
+                      count: setAside.length,
+                    })}
+                  </p>
+                  <p className="text-sm text-gray-700 mt-1">
+                    {t('reports.setAsideBody', 'An organiser decided these do not count. They stay in the record and in the Mark history sheet.')}
+                  </p>
+                  {list(setAside, 'text-gray-800')}
                 </div>
               )}
             </>
@@ -398,7 +489,7 @@ export default function Reports() {
               <div className="text-xs text-gray-500">{t('reports.stations', 'Stations')}</div>
             </div>
             <div className="bg-gray-50 rounded-lg p-3 text-center">
-              <div className="text-2xl font-bold text-gray-900">{evaluations.length}</div>
+              <div className="text-2xl font-bold text-gray-900">{counted.length}</div>
               <div className="text-xs text-gray-500">{t('reports.evaluations', 'Evaluations')}</div>
             </div>
           </div>
@@ -431,12 +522,55 @@ export default function Reports() {
             className="w-full border border-gray-300 rounded-lg px-3 py-2 mb-4"
           >
             <option value="">{t('reports.chooseCandidate', '-- Choose a candidate --')}</option>
-            {evaluatedCandidates.map((candidate) => (
+            {/* Everyone with any mark, so a mark set aside can be found and
+                counted again. */}
+            {examinedCandidates.map((candidate) => (
               <option key={candidate.id} value={candidate.id}>
                 {candidate.candidateNumber} - {candidate.name}
+                {evaluatedCandidates.includes(candidate) ? '' : ` (${t('reports.noCountedMark', 'no mark counted')})`}
               </option>
             ))}
           </select>
+
+          {/* Every mark this student has, counted or not, with the means to
+              set one aside — a rehearsal mark, the wrong student — or bring
+              it back. Nothing is deleted; the decision and its reason are kept. */}
+          {selectedCandidateId && (
+            <div className="mb-4">
+              <h3 className="text-sm font-medium text-gray-900 mb-2">
+                {t('reports.marksOfStudent', 'Marks for this student')}
+              </h3>
+              <ul className="space-y-2 text-sm">
+                {evaluations
+                  .filter((e) => e.candidateId === selectedCandidateId)
+                  .sort((a, b) => timeOf(a.startTime) - timeOf(b.startTime))
+                  .map((m) => {
+                    const state = states.get(m.id);
+                    const counts = state?.status === 'counted';
+                    return (
+                      <li key={m.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-gray-50 rounded-lg p-2">
+                        <span className={counts ? 'font-medium text-gray-900' : 'line-through text-gray-500'}>
+                          {selectedExam?.stations.find((st) => st.id === m.stationId)?.name ?? m.stationId}:{' '}
+                          {m.totalScore}/{m.maxPossibleScore}
+                        </span>
+                        <span className="text-gray-500">
+                          {m.examinerName}, {when(m.startTime)}
+                        </span>
+                        <span className="text-xs text-gray-600">{describe(state)}</span>
+                        {state?.status !== 'replaced' && (
+                          <button
+                            onClick={() => decide(m, !counts)}
+                            className="ml-auto px-2 py-1 text-xs rounded-md border border-gray-300 text-gray-700 hover:bg-white"
+                          >
+                            {counts ? t('reports.dontCount', "Don't count") : t('reports.countAgain', 'Count again')}
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+              </ul>
+            </div>
+          )}
 
           {selectedCandidateId && candidateEvaluations.length > 0 && (
             <>
@@ -477,7 +611,7 @@ export default function Reports() {
           </p>
 
           <div className="space-y-2 max-h-96 overflow-y-auto">
-            {evaluations.map((evaluation) => {
+            {counted.map((evaluation) => {
               const station = selectedExam?.stations.find((s) => s.id === evaluation.stationId);
               const candidate = candidates.find((c) => c.id === evaluation.candidateId);
               const percentage = ((evaluation.totalScore / evaluation.maxPossibleScore) * 100).toFixed(0);
@@ -529,7 +663,7 @@ export default function Reports() {
           kind={printing.kind}
           exam={selectedExam}
           candidates={evaluatedCandidates}
-          evaluations={evaluations}
+          evaluations={counted}
           circuits={circuits}
           candidate={
             printing.evaluation

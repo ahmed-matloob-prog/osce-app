@@ -7,7 +7,7 @@ import { useCheckInStore } from '../stores/checkInStore';
 import { useSyncStore } from '../stores/syncStore';
 import type { ChecklistItem, Candidate, IdentificationMethod } from '../types';
 import { GLOBAL_RATING_LABELS, IDENTIFICATION_METHOD_LABELS } from '../types';
-import { validateQR, findCandidateByNumber, candidatesForExam } from '../utils/qrUtils';
+import { validateQR, findCandidateByNumber, candidatesForExam, normalizeCandidateNumber } from '../utils/qrUtils';
 import { downloadBackup } from '../services/backupExporter';
 import { db } from '../db/schema';
 import { lookUpStudentInCloud } from '../db/sync';
@@ -57,6 +57,8 @@ export default function ActiveExam() {
   const [selectedCandidateId, setSelectedCandidateId] = useState('');
   const [showCandidateSelector, setShowCandidateSelector] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  /** Submit was pressed with items unscored: point them out. */
+  const [showUnscored, setShowUnscored] = useState(false);
   const [showQRScanner, setShowQRScanner] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [scanError, setScanError] = useState<string | null>(null);
@@ -159,6 +161,7 @@ export default function ActiveExam() {
   // so the dependency list can say exactly what it means.
   const stationTimeLimit = currentStation?.timeLimit;
   const evaluationId = currentEvaluation?.id;
+  useEffect(() => setShowUnscored(false), [evaluationId]);
 
   useEffect(() => {
     if (stationTimeLimit === undefined || !evaluationId) return;
@@ -265,7 +268,7 @@ export default function ActiveExam() {
     if (!query || lookingUp) return;
     const match = findCandidateByNumber(examCandidates, query);
     if (match) proposeCandidate(match, 'typed-id');
-    else if (/^\d+$/.test(query)) findInCloud(query, 'typed-id');
+    else if (/^\d+$/.test(normalizeCandidateNumber(query))) findInCloud(normalizeCandidateNumber(query), 'typed-id');
   }, [searchQuery, lookingUp, examCandidates, proposeCandidate, findInCloud]);
 
   // Handle QR code scan result.
@@ -318,10 +321,13 @@ export default function ActiveExam() {
   const filteredCandidates = circuitCandidates.filter((c) => {
     if (!searchQuery) return true;
     const query = searchQuery.toLowerCase();
+    // A college ID typed with Arabic digits matches too.
+    const digits = normalizeCandidateNumber(searchQuery);
     return (
       c.name.toLowerCase().includes(query) ||
       c.nameAr?.toLowerCase().includes(query) ||
-      c.candidateNumber.toLowerCase().includes(query)
+      c.candidateNumber.toLowerCase().includes(query) ||
+      (digits !== '' && normalizeCandidateNumber(c.candidateNumber).includes(digits))
     );
   });
 
@@ -334,12 +340,17 @@ export default function ActiveExam() {
   const handleSubmit = async () => {
     if (!currentEvaluation) return;
 
-    // Check if all items are scored
-    const unscoredItems = currentEvaluation.scores.filter((s) => s.score < 0);
-    if (unscoredItems.length > 0) {
-      if (!confirm(`${unscoredItems.length} items not scored. Submit anyway?`)) {
-        return;
-      }
+    // Every item must be scored. A skipped item used to count as 0 with
+    // nobody having decided it: at the formative exam of 30 Nov 2026, 91 of
+    // 226 marks went in with items skipped, past a "Submit anyway?" that one
+    // tap dismissed. A student who did not do something is scored 0 on purpose.
+    const unscored = currentEvaluation.scores.filter((s) => s.score < 0);
+    if (unscored.length > 0) {
+      setShowUnscored(true);
+      document
+        .getElementById(`item-${unscored[0].itemId}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
     }
 
     setIsSubmitting(true);
@@ -840,7 +851,11 @@ export default function ActiveExam() {
                   const currentScore = scoreEntry?.score ?? -1;
 
                   return (
-                    <div key={item.id} className="px-4 py-3">
+                    <div
+                      key={item.id}
+                      id={`item-${item.id}`}
+                      className={`px-4 py-3 ${showUnscored && currentScore < 0 ? 'bg-red-50 ring-2 ring-inset ring-red-300' : ''}`}
+                    >
                       <div className="flex items-start justify-between gap-4">
                         <div className="flex-1 text-sm text-gray-900">{item.text}</div>
                         <div className="flex gap-1">
@@ -890,7 +905,11 @@ export default function ActiveExam() {
                   const currentScore = scoreEntry?.score ?? -1;
 
                   return (
-                    <div key={item.id} className="px-4 py-3">
+                    <div
+                      key={item.id}
+                      id={`item-${item.id}`}
+                      className={`px-4 py-3 ${showUnscored && currentScore < 0 ? 'bg-red-50 ring-2 ring-inset ring-red-300' : ''}`}
+                    >
                       <div className="flex items-start justify-between gap-4">
                         <div className="flex-1 text-sm text-gray-900">{item.text}</div>
                         <div className="flex gap-1">
@@ -971,6 +990,25 @@ export default function ActiveExam() {
                   sway the examiner's own global rating. */}
             </div>
 
+            {showUnscored &&
+              (() => {
+                const unscored = currentEvaluation.scores.filter((s) => s.score < 0);
+                if (unscored.length === 0) return null;
+                const numbers = unscored
+                  .map((s) => currentStation.checklistItems.findIndex((i) => i.id === s.itemId) + 1)
+                  .sort((a, b) => a - b)
+                  .join(', ');
+                return (
+                  <p role="alert" className="mb-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg p-3">
+                    {t('exam.scoreEveryItem', {
+                      defaultValue:
+                        'Score every item before submitting. Not scored yet: item {{numbers}}. If the student did not do it, tap 0.',
+                      count: unscored.length,
+                      numbers,
+                    })}
+                  </p>
+                );
+              })()}
             <button
               onClick={handleSubmit}
               disabled={isSubmitting}

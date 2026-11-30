@@ -4,6 +4,7 @@ import { db } from '../db/schema';
 import { useSyncStore } from './syncStore';
 import { sendMarksDirectly } from '../db/sync';
 import { isFirebaseConfigured } from '../services/firebase';
+import { getDeviceId } from '../utils/pinUtils';
 import type {
   ExamTemplate,
   Station,
@@ -12,6 +13,7 @@ import type {
   ExamSession,
   ItemScore,
   IdentificationMethod,
+  MarkDecision,
 } from '../types';
 
 interface ExamState {
@@ -31,6 +33,8 @@ interface ExamState {
   addExam: (exam: Omit<ExamTemplate, 'id' | 'createdAt' | 'updatedAt'>) => Promise<ExamTemplate>;
   updateExam: (id: string, updates: Partial<ExamTemplate>) => Promise<void>;
   deleteExam: (id: string) => Promise<void>;
+  /** Record that a mark does, or does not, count — kept as history, never edited. */
+  decideMark: (examId: string, evaluationId: string, counted: boolean, reason: string) => Promise<void>;
   loadDeletedExams: () => Promise<void>;
   restoreExam: (id: string) => Promise<void>;
 
@@ -110,6 +114,21 @@ export const useExamStore = create<ExamState>((set, get) => ({
     // timed retry never fires there, and an edit made mid-exam would otherwise
     // wait for somebody to reload the page before any tablet saw it.
     useSyncStore.getState().syncInBackground();
+  },
+
+  decideMark: async (examId, evaluationId, counted, reason) => {
+    // Read the stored copy, not the one in memory: the decision log must not
+    // lose an entry another screen or a sync added a moment ago.
+    const exam = await db.examTemplates.get(examId);
+    if (!exam) return;
+    const decision: MarkDecision = {
+      evaluationId,
+      counted,
+      reason: reason.trim(),
+      decidedAt: new Date(),
+      decidedBy: getDeviceId(),
+    };
+    await get().updateExam(examId, { markDecisions: [...(exam.markDecisions ?? []), decision] });
   },
 
   // Delete an exam

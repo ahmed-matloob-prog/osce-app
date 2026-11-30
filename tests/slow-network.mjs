@@ -359,7 +359,7 @@ await P.getByRole('button', { name: /Student 12 / }).first().click();
 await P.waitForTimeout(1200);
 await P.getByRole('button', { name: /Start scoring|Score again/i }).first().click();
 await P.waitForTimeout(1200);
-for (const b of await P.getByRole('button', { name: /^Done$/ }).all()) await b.click().catch(() => {});
+for (const b of await P.getByRole('button', { name: /^2$/ }).all()) await b.click().catch(() => {});
 await P.waitForTimeout(500);
 await P.getByRole('button', { name: /Submit Evaluation/i }).click();
 const submittedAt = Date.now();

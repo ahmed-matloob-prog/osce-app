@@ -137,11 +137,13 @@ check('no student of another exam, and no hidden student',
 check('its exam\'s check-ins (to place a visiting student)',
   (await P.evaluate(allRows, 'checkIns')).filter((c) => !c.deleted && c.examId === F.EXAM_ID).length, 40);
 
-console.log('\n2. A student from circuit 2, typed by college ID');
+console.log('\n2. A student from circuit 2, typed by college ID in Arabic digits');
+// Formative exam, 30 Nov 2026: an ID typed on an Arabic keyboard matched
+// nobody, and a roster student was registered again as a walk-in.
 await P.getByRole('button', { name: /^Start Session$/ }).click();
 await P.waitForTimeout(2500);
 const findBox = P.getByPlaceholder('College ID, or search by name');
-await findBox.fill('2005');
+await findBox.fill('٢٠٠٥');
 await P.getByRole('button', { name: /^Find$/ }).click();
 await P.waitForTimeout(4000);
 let body = await P.locator('body').innerText();

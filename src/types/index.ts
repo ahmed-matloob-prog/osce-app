@@ -101,6 +101,28 @@ export interface ExamTemplate {
    * person — the same honest limit as everything else on the device.
    */
   cardSecret?: string;
+
+  /**
+   * Decisions about which marks count, oldest first. Append-only: a mark set
+   * aside and later counted again has two entries, so the record of who did
+   * what, when and why survives. The latest entry for a mark is its state.
+   *
+   * Kept on the exam because the marks themselves are write-once in the
+   * cloud. Merged entry by entry on sync (see mergeMarkDecisions), so two
+   * organisers deciding at once do not overwrite each other.
+   */
+  markDecisions?: MarkDecision[];
+}
+
+/** One organiser's decision that a mark does, or does not, count. */
+export interface MarkDecision {
+  evaluationId: string;
+  counted: boolean;
+  /** Why, in the organiser's words: "rehearsal test", "wrong student". */
+  reason: string;
+  decidedAt: Date;
+  /** The device it was made on; there are no user accounts. */
+  decidedBy: string;
 }
 
 // Candidate

@@ -5,7 +5,7 @@ import { useExamStore } from '../stores/examStore';
 import { useCheckInStore } from '../stores/checkInStore';
 import { useCandidateStore } from '../stores/candidateStore';
 import type { ExamTemplate, Circuit, Candidate, CheckIn as CheckInRecord } from '../types';
-import { validateQR, findCandidateByNumber, candidatesForExam } from '../utils/qrUtils';
+import { validateQR, findCandidateByNumber, candidatesForExam, normalizeCandidateNumber } from '../utils/qrUtils';
 import CircuitListSheet from '../components/CircuitListSheet';
 import { getDeviceId } from '../utils/pinUtils';
 import {
@@ -356,7 +356,7 @@ export default function CheckIn() {
     // Find candidate by number or name
     const candidate = examCandidates.find(
       (c) =>
-        c.candidateNumber.toLowerCase() === query ||
+        normalizeCandidateNumber(c.candidateNumber) === normalizeCandidateNumber(query) ||
         c.name.toLowerCase().includes(query) ||
         c.nameAr?.includes(query)
     );
