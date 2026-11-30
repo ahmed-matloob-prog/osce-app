@@ -71,6 +71,11 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        // Published results are plain pages, not part of the app: keep them
+        // out of the offline copy, and let the browser load them rather than
+        // the service worker answering with the app.
+        globIgnores: ['results/**'],
+        navigateFallbackDenylist: [/^\/results\//],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
