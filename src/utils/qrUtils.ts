@@ -75,9 +75,18 @@ export function validateQR(qrText: string, currentExamId: string): QRValidation 
  * them would merge two students if an institution ever issued both `0024001`
  * and `24001`. The spreadsheet-ate-my-zeros case is handled as an explicit
  * fallback in `findCandidateByNumber` instead.
+ *
+ * Digits typed on an Arabic keyboard (٢٥١٧٥, or the Persian ۲۵۱۷۵) become
+ * 25175. Without this a phone set to Arabic typed an ID that matched nobody,
+ * and the examiner registered a student who was already on the roster as a
+ * new one (formative exam, 30 Nov 2026).
  */
 export function normalizeCandidateNumber(value: string | undefined | null): string {
-  return (value ?? '').trim().toUpperCase();
+  return (value ?? '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .trim()
+    .toUpperCase();
 }
 
 /**

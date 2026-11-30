@@ -5,6 +5,7 @@
 //   npm run serve:dist        # terminal 3
 //   npm run test:reports
 import { chromium } from 'playwright-core';
+import { createRequire } from 'node:module';
 import * as F from './sync-fixture.mjs';
 
 const CHROME =
@@ -245,6 +246,54 @@ console.log('   admin device sees: ' + (body7.match(/[0-9]+ evaluations found[^\
 check('the new mark is counted', /3 evaluations found/.test(body7), true);
 check('and its student is fetched from the cloud, not reported missing',
   [/2 candidates/.test(body7), /belong to students not on this device/.test(body7)], [true, false]);
+
+console.log('\n8. An organiser sets a mark aside, with a reason, and can bring it back');
+// Formative exam, 30 Nov 2026: rehearsal marks sat in the exam with nothing to
+// set them aside, and a re-scored student's exports could show the 0 she was
+// first given. Marks cannot be deleted; the decision is recorded instead, and
+// every changed mark stays in the record.
+adminPage.removeAllListeners('dialog');
+let answer = 'rehearsal test';
+adminPage.on('dialog', (d) => d.accept(d.type() === 'prompt' ? answer : undefined));
+const decisionsInCloud = async () => {
+  const j = await (await fetch(`${FS}/exams/${F.EXAM_ID}`, { headers: { Authorization: 'Bearer owner' } })).json();
+  return (j.fields?.markDecisions?.arrayValue?.values ?? []).length;
+};
+const red8 = adminPage.locator('div.bg-red-50', { hasText: 'scored more than once' });
+await red8.locator('li li', { hasText: '1/4' }).getByRole('button', { name: "Don't count" }).click();
+await adminPage.waitForTimeout(2500);
+let body8 = await adminPage.locator('body').innerText();
+console.log('   now: ' + (body8.match(/[0-9]+ evaluations found[^\n]*/) || ['nothing'])[0]);
+check('the mark set aside no longer counts', /2 evaluations found \(1 more not counted\)/.test(body8), true);
+check('so the double-scoring warning is resolved', /scored more than once at the same station/.test(body8), false);
+check('it is listed as not counted, with the reason given',
+  /1 mark\(s\) not counted/.test(body8) && /Not counted: rehearsal test/.test(body8), true);
+let inCloud8 = 0;
+for (let i = 0; i < 10 && inCloud8 < 1; i++) { await adminPage.waitForTimeout(1500); inCloud8 = await decisionsInCloud(); }
+check('the decision reaches the cloud, on the exam', inCloud8, 1);
+
+const XLSX = createRequire(import.meta.url)('xlsx');
+const [download] = await Promise.all([
+  adminPage.waitForEvent('download'),
+  adminPage.getByRole('button', { name: 'Download Excel' }).click(),
+]);
+const book = XLSX.readFile(await download.path());
+const history = XLSX.utils.sheet_to_json(book.Sheets['Mark history'] ?? {}, { header: 1 });
+check('the Excel download has a Mark history sheet with the mark set aside, and why',
+  history.some((r) => r[5] === 1 && /Not counted: rehearsal test/.test(String(r[7]))), true);
+check('and the mark that counts beside it', history.some((r) => r[5] === 3 && r[7] === 'Counted'), true);
+const summary = XLSX.utils.sheet_to_json(book.Sheets['Raw Data'] ?? {}, { header: 1 });
+check('the results themselves hold only counted marks (2)', summary.length - 1, 2);
+
+answer = 'it stands after all';
+await adminPage.getByRole('button', { name: 'Count again' }).first().click();
+await adminPage.waitForTimeout(2500);
+body8 = await adminPage.locator('body').innerText();
+check('counted again: the warning is back, for a person to settle',
+  [/3 evaluations found/.test(body8), /scored more than once at the same station/.test(body8)], [true, true]);
+let inCloud8b = 0;
+for (let i = 0; i < 10 && inCloud8b < 2; i++) { await adminPage.waitForTimeout(1500); inCloud8b = await decisionsInCloud(); }
+check('both decisions are kept, not overwritten', inCloud8b, 2);
 
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'}\n`);
 await browser.close();

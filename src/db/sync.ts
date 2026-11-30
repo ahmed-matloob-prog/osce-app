@@ -29,6 +29,7 @@ import {
   getCandidateByNumber,
   normalizeCandidateNumber,
 } from './schema';
+import { mergeMarkDecisions } from '../services/markStatus';
 import type {
   Evaluation,
   ExamTemplate,
@@ -647,13 +648,29 @@ export async function mergeCloudExamsWithLocal(): Promise<{
     cloudVersions.set(cloudExam.id, cloudTime);
     const localExam = await db.examTemplates.get(cloudExam.id);
 
+    // Decisions about which marks count are merged entry by entry, whichever
+    // copy of the exam wins: two organisers setting marks aside at the same
+    // time must not overwrite each other's decisions.
+    const decisions = mergeMarkDecisions(localExam?.markDecisions, cloudExam.markDecisions);
+    const cloudLacks = decisions.length > (cloudExam.markDecisions?.length ?? 0);
+
     if (!localExam) {
       // New exam from cloud
-      await db.examTemplates.put(cloudExam);
+      await db.examTemplates.put({ ...cloudExam, markDecisions: decisions });
       added++;
     } else if (cloudTime > (asDate(localExam.updatedAt)?.getTime() || 0)) {
-      await db.examTemplates.put(cloudExam);
+      // Taking the cloud's copy, plus any decisions only this device holds —
+      // and then this copy is newer, so the next push carries them up.
+      await db.examTemplates.put({
+        ...cloudExam,
+        markDecisions: decisions,
+        ...(cloudLacks ? { updatedAt: new Date() } : {}),
+      });
       updated++;
+    } else if (decisions.length > (localExam.markDecisions?.length ?? 0)) {
+      // This device's copy is the newer one and is pushed as it is; it must
+      // carry the cloud's decisions with it.
+      await db.examTemplates.update(localExam.id, { markDecisions: decisions });
     } else if (localExam.deletedAt && !(localExam.deletedAt instanceof Date)) {
       // Written by an earlier version that stored the cloud's Timestamp as-is.
       await db.examTemplates.update(localExam.id, { deletedAt: asDate(localExam.deletedAt) });

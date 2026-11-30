@@ -7,15 +7,35 @@ import type {
   Circuit,
 } from '../types';
 
+/** One mark with a story — re-scored, set aside, or one of two that count. */
+export interface MarkHistoryRow {
+  collegeId: string;
+  name: string;
+  station: string;
+  examiner: string;
+  scoredAt: Date;
+  score: number;
+  max: number;
+  /** Counted, replaced by a re-score, or not counted and why. */
+  status: string;
+  /** For a mark set aside: the device the decision was made on. */
+  decidedBy: string;
+}
+
 /**
  * Export cohort results to Excel
  * Creates a comprehensive workbook with multiple sheets
+ *
+ * `evaluations` are the counted marks only. `history` lists every mark that
+ * was re-scored or set aside, so the record of what changed travels with the
+ * results instead of disappearing from them.
  */
 export function exportCohortToExcel(
   exam: ExamTemplate,
   candidates: Candidate[],
   evaluations: Evaluation[],
-  circuits?: Circuit[]
+  circuits?: Circuit[],
+  history: MarkHistoryRow[] = []
 ): void {
   const workbook = XLSX.utils.book_new();
 
@@ -41,6 +61,19 @@ export function exportCohortToExcel(
   const statsData = createStatisticsSheet(exam, candidates, evaluations);
   const statsSheet = XLSX.utils.aoa_to_sheet(statsData);
   XLSX.utils.book_append_sheet(workbook, statsSheet, 'Statistics');
+
+  // Sheet 5: Mark history — every mark that was re-scored or set aside
+  const historySheet = XLSX.utils.aoa_to_sheet([
+    ['College ID', 'Name', 'Station', 'Examiner', 'Scored at', 'Score', 'Max', 'Status', 'Decided on device'],
+    ...(history.length > 0
+      ? history.map((h) => [
+          h.collegeId, h.name, h.station, h.examiner, h.scoredAt.toLocaleString(),
+          h.score, h.max, h.status, h.decidedBy,
+        ])
+      : [['No mark was re-scored or set aside.']]),
+  ]);
+  historySheet['!cols'] = [12, 30, 24, 24, 20, 7, 6, 60, 22].map((wch) => ({ wch }));
+  XLSX.utils.book_append_sheet(workbook, historySheet, 'Mark history');
 
   // Download
   const filename = `${exam.name.replace(/\s+/g, '_')}_Results.xlsx`;

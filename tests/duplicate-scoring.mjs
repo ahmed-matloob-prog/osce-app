@@ -76,7 +76,7 @@ const proposeStudent = async () => {
 /** Score every item and submit. */
 const scoreAndSubmit = async () => {
   // Give every checklist item its top score.
-  for (const label of ['Done', 'Done']) {
+  for (const label of ['2']) {
     const b = page.getByRole('button', { name: new RegExp(`^${label}$`) });
     const n = await b.count();
     for (let i = 0; i < n; i++) await b.nth(i).click().catch(() => {});
@@ -100,6 +100,21 @@ check('no duplicate warning', /Already scored at this station/.test(body), false
 check('the button invites scoring', /Start scoring/.test(body), true);
 await page.getByRole('button', { name: /Start scoring/i }).click();
 await page.waitForTimeout(1500);
+
+// Formative exam, 30 Nov 2026: 91 of 226 marks went in with items skipped,
+// past a "Submit anyway?" that one tap dismissed. Every item must be scored.
+await page.getByRole('button', { name: /Submit Evaluation/i }).click();
+await page.waitForTimeout(1200);
+const blocked = await page.locator('[role="alert"]').innerText().catch(() => '');
+check('Submit with nothing scored is refused, naming the items',
+  /Score every item before submitting\. Not scored yet: items 1, 2/.test(blocked), true);
+check('and nothing was saved', await page.evaluate(() => new Promise((r) => {
+  const q = indexedDB.open('OSCEDatabase');
+  q.onsuccess = () => {
+    const a = q.result.transaction('evaluations', 'readonly').objectStore('evaluations').count();
+    a.onsuccess = () => r(a.result);
+  };
+})), 0);
 await scoreAndSubmit();
 
 const afterFirst = await page.evaluate(() => new Promise((r) => {
@@ -177,6 +192,8 @@ check('and NOT as a duplicate nobody noticed',
   /scored more than once at the same station/.test(body), false);
 check('the later mark is named as the intended result',
   /the later one is the intended result/.test(body), true);
+check('only the later mark counts; the earlier one is kept, not counted',
+  /1 evaluations found \(1 more not counted\)/.test(body), true);
 
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'}\n`);
 await browser.close();
